@@ -194,3 +194,13 @@ Apache License 2.0 — [LICENSE](LICENSE) · [NOTICE](NOTICE).
 The private **U-Link Enterprise** edition adds a central console, RBAC/SSO,
 multi-tenant MSP support, a Windows admin helper, policy/approval flows, audit
 export to SIEM, signed installers, and support. The core stays Apache-2.0.
+
+<!-- xlink:related -->
+
+## 相关项目
+
+- [泊舟 AI 小程序 · PodApp](https://github.com/dongsheng123132/podapp): 贴在 AI 工作台旁的小程序舱，提供切图、真二维码替换和图片标注等动作。人和 AI 共用同一条执行路径。
+- [影核 · ActionParity](https://github.com/dongsheng123132/action-parity): 让 GUI、CLI、MCP 与 API 调用同一个无界面动作核心。开放规范、SDK 与可执行示例一起维护。
+- [U-DSH 便携版](https://github.com/dongsheng123132/u-dsh-deepseek-harness-portable): 解压即用、免安装的 DeepSeek Harness：Windows 与 macOS 同一支盘，会话与配置跟着文件夹走，不写系统盘；内置设备钱包额度，首次启动不需要自己配 Key。
+
+全部项目见[官网项目索引](https://www.hequbing.com/#p-u-link)。
