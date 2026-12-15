@@ -3,10 +3,12 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dongsheng123132/remote-agent/internal/devicekey"
 	"github.com/dongsheng123132/remote-agent/internal/protocol"
 	"github.com/dongsheng123132/remote-agent/internal/wsconn"
 	"github.com/gorilla/websocket"
@@ -142,5 +144,99 @@ func TestRegisteredAgentResultDeviceIDIsForcedToOwnIdentity(t *testing.T) {
 	}
 	if got.RequestID != "req-2" || got.DeviceID != "dev-1" {
 		t.Fatalf("device_id was not forced to registered identity: %+v", got)
+	}
+}
+
+// Pending enrollment must not confer result-frame identity. The same socket
+// only becomes valid after Hub registers it via TypeEnrollApprove.
+func TestPendingEnrollmentCannotInjectResultBeforeOrAfterApproval(t *testing.T) {
+	hub := NewHub("agent", "controller")
+	hub.SetRequireDeviceKeys(true)
+	mux := http.NewServeMux()
+	h := NewHandler(hub)
+	mux.HandleFunc("/ws/agent", h.HandleAgent)
+	mux.HandleFunc("/ws/controller", h.HandleController)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	_, pub, err := devicekey.LoadOrCreate(filepath.Join(t.TempDir(), "device.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := devicekey.PublicBase64(pub)
+
+	ctrlRaw, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/controller", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrlRaw.Close() })
+	if err := ctrlRaw.WriteJSON(protocol.Message{Type: protocol.TypeAuth, Token: "controller"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readType(t, ctrlRaw, protocol.TypeAuthResult); !got.Success {
+		t.Fatalf("controller auth failed: %s", got.Error)
+	}
+
+	agentRaw, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = agentRaw.Close() })
+	if err := agentRaw.WriteJSON(protocol.Message{Type: protocol.TypeAuth, Token: "agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readType(t, agentRaw, protocol.TypeAuthResult); !got.Success {
+		t.Fatalf("agent auth failed: %s", got.Error)
+	}
+	if err := agentRaw.WriteJSON(protocol.Message{
+		Type: protocol.TypeRegister, DeviceID: "pc-new", Hostname: "h", OS: "linux", Version: "t",
+		PublicKey: pubB64, RequestEnrollment: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code := readType(t, agentRaw, protocol.TypeEnrollCode).Code
+	if code == "" {
+		t.Fatal("no enrollment code")
+	}
+
+	// Before approval: injecting a result must be ignored.
+	ctrlConn1, ctrlClient1 := newControllerCapture(t)
+	hub.RegisterPending("req-before", "pc-new", protocol.TypeExec, ctrlConn1, 0)
+	if err := agentRaw.WriteJSON(protocol.Message{
+		Type: protocol.TypeResult, RequestID: "req-before", DeviceID: "", ExitCode: 0, Stdout: "injected-before-approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectNoControllerMessage(t, ctrlClient1)
+
+	// Approve the pending enrollment through the controller protocol.
+	if err := ctrlRaw.WriteJSON(protocol.Message{Type: protocol.TypeEnrollApprove, Code: code}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readType(t, ctrlRaw, protocol.TypeEnrollResult); !got.Success {
+		t.Fatalf("enrollment approval failed: %s", got.Error)
+	}
+	// The agent receives enroll_approved on the existing socket (no reconnect).
+	_ = agentRaw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if got := readType(t, agentRaw, protocol.TypeEnrollApproved); got.DeviceID != "pc-new" {
+		t.Fatalf("unexpected approval frame: %+v", got)
+	}
+
+	// After approval, the same socket is a registered device and may send results.
+	ctrlConn2, ctrlClient2 := newControllerCapture(t)
+	hub.RegisterPending("req-after", "pc-new", protocol.TypeExec, ctrlConn2, 0)
+	if err := agentRaw.WriteJSON(protocol.Message{
+		Type: protocol.TypeResult, RequestID: "req-after", DeviceID: "", ExitCode: 0, Stdout: "after-approval",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = ctrlClient2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var got protocol.Message
+	if err := ctrlClient2.ReadJSON(&got); err != nil {
+		t.Fatalf("approved device result was not forwarded: %v", err)
+	}
+	if got.RequestID != "req-after" || got.DeviceID != "pc-new" || got.Stdout != "after-approval" {
+		t.Fatalf("unexpected result after approval: %+v", got)
 	}
 }

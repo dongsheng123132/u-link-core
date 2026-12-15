@@ -246,11 +246,6 @@ func (h *Handler) HandleAgent(w http.ResponseWriter, r *http.Request) {
 
 	authenticated := false
 	var pending *pendingRegister
-	// registeredDeviceID is set only after this connection completed
-	// registration (legacy immediate mode or TypeRegisterProof). It is the
-	// only device identity we trust when forwarding result frames; clients
-	// cannot spoof another device_id or inject a result without registering.
-	registeredDeviceID := ""
 	_ = rawConn.SetReadDeadline(time.Now().Add(agentReadTimeout))
 
 	for {
@@ -303,13 +298,7 @@ func (h *Handler) HandleAgent(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-			if p == nil {
-				// Legacy (device-key enforcement off) mode registers
-				// immediately inside beginRegistration.
-				registeredDeviceID = msg.DeviceID
-			} else {
-				pending = p
-			}
+			pending = p
 
 		case protocol.TypeRegisterProof:
 			if !authenticated || pending == nil {
@@ -326,7 +315,6 @@ func (h *Handler) HandleAgent(w http.ResponseWriter, r *http.Request) {
 				pending = nil
 				return
 			}
-			registeredDeviceID = pending.deviceID
 			pending = nil
 
 		case protocol.TypeResult, protocol.TypeFilePushAck,
@@ -336,15 +324,19 @@ func (h *Handler) HandleAgent(w http.ResponseWriter, r *http.Request) {
 			// Don't unregister on chunk delivery — only the final
 			// TypeResult / EOF chunk closes the request.
 			//
-			// SECURITY: only an authenticated, registered agent may submit
-			// result frames, and the device_id is forced to the identity this
-			// connection registered as. Otherwise an unauthenticated socket
-			// (or a token-only socket that never registered) could inject a
-			// guessed request_id's result.
-			if !authenticated || registeredDeviceID == "" {
+			// SECURITY: only an authenticated connection that Hub currently
+			// maps to a registered device may submit result frames. Resolve
+			// identity from Hub on every frame (not a local flag): a pending
+			// enrollment socket is not in Hub.devices until approval, an
+			// enrollment approved via TypeEnrollApprove becomes valid on the
+			// same socket without reconnecting, and a revoked/superseded
+			// connection loses its identity immediately. DeviceID is forced
+			// to that identity so an agent cannot spoof another device.
+			deviceID := h.hub.DeviceIDForConn(conn)
+			if !authenticated || deviceID == "" {
 				continue
 			}
-			msg.DeviceID = registeredDeviceID
+			msg.DeviceID = deviceID
 			h.hub.ForwardResult(msg)
 
 		case protocol.TypeHeartbeat:

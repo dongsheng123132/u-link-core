@@ -451,6 +451,23 @@ func (h *Hub) RemoveController(conn *wsconn.Conn) {
 	delete(h.controllers, conn)
 }
 
+// DeviceIDForConn returns the device ID currently registered to this exact
+// connection generation, or "" if the connection is unregistered, pending,
+// revoked, or superseded by a newer connection for the same device ID.
+// Result-forwarding uses Hub as the single source of truth for connection
+// identity: local registration flags can be stale after enrollment approval
+// (which registers the same socket from another goroutine).
+func (h *Hub) DeviceIDForConn(conn *wsconn.Conn) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for id, d := range h.devices {
+		if d.Conn == conn {
+			return id
+		}
+	}
+	return ""
+}
+
 // GetDeviceList returns all registered devices.
 func (h *Hub) GetDeviceList() []protocol.DeviceInfo {
 	h.mu.RLock()
