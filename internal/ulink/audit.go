@@ -55,7 +55,10 @@ const maxAuditTail = 1000
 // usage logs can be ~1 GB with thousands of multi-KB command strings; reading
 // from the end makes a tail read proportional to the requested tail rather
 // than the whole history.
-const auditTailChunk = 64 * 1024
+const (
+	auditTailChunk       = 64 * 1024
+	auditTailMaxBackscan = 64 * 1024 * 1024 // hard cap on bytes walked backwards
+)
 
 // ReadAuditTail returns the last n entries in file order. It walks backwards
 // from EOF in bounded chunks, then parses/redacts only the selected lines.
@@ -85,60 +88,79 @@ func ReadAuditTail(path string, n int) ([]AuditEntry, error) {
 		return nil, nil
 	}
 
-	// Read backwards until we have seen n+1 newlines (one boundary plus the
-	// requested entries). A single command line can exceed auditTailChunk, so
-	// loop until enough separators are found or the whole file was consumed.
 	pos := size
 	newlines := 0
+	backscan := 0
 	var chunks [][]byte
-	for pos > 0 && newlines < n+1 {
-		readSize := int64(auditTailChunk)
-		if pos < readSize {
-			readSize = pos
-		}
-		pos -= readSize
-		buf := make([]byte, readSize)
-		rn, rerr := f.ReadAt(buf, pos)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return nil, rerr
-		}
-		buf = buf[:rn]
-		for _, b := range buf {
-			if b == '\n' {
-				newlines++
-			}
-		}
-		chunks = append(chunks, buf)
-	}
-
-	total := 0
-	for _, c := range chunks {
-		total += len(c)
-	}
-	tail := make([]byte, 0, total)
-	for i := len(chunks) - 1; i >= 0; i-- {
-		tail = append(tail, chunks[i]...)
-	}
-	lines := bytes.Split(tail, []byte("\n"))
-	if pos > 0 && len(lines) > 0 {
-		// The first element is probably a mid-line fragment; drop it.
-		lines = lines[1:]
-	}
 	out := make([]AuditEntry, 0, n)
-	for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+	needMore := false
+
+	for {
+		// Read backwards until we have seen n+1 newlines (one boundary plus
+		// the requested entries), or until the backscan cap/file start.
+		// A single command line can exceed auditTailChunk, so loop until
+		// enough separators are found.
+		for pos > 0 && backscan < auditTailMaxBackscan && (newlines < n+1 || needMore) {
+			needMore = false
+			readSize := int64(auditTailChunk)
+			if pos < readSize {
+				readSize = pos
+			}
+			if remaining := int64(auditTailMaxBackscan - backscan); readSize > remaining {
+				readSize = remaining
+			}
+			pos -= readSize
+			backscan += int(readSize)
+			buf := make([]byte, readSize)
+			rn, rerr := f.ReadAt(buf, pos)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return nil, rerr
+			}
+			buf = buf[:rn]
+			for _, b := range buf {
+				if b == '\n' {
+					newlines++
+				}
+			}
+			chunks = append(chunks, buf)
 		}
-		var e AuditEntry
-		if err := json.Unmarshal(line, &e); err != nil {
-			continue
+
+		total := 0
+		for _, c := range chunks {
+			total += len(c)
 		}
-		// Redact again on read so legacy lines written before v0.6 do not
-		// leak secrets into an AI context through `ulink_audit`.
-		e.Command = redact.String(e.Command)
-		e.Error = redact.String(e.Error)
-		out = append(out, e)
+		tail := make([]byte, 0, total)
+		for i := len(chunks) - 1; i >= 0; i-- {
+			tail = append(tail, chunks[i]...)
+		}
+		lines := bytes.Split(tail, []byte("\n"))
+		startIdx := 0
+		if pos > 0 && len(lines) > 0 {
+			// The first element is probably a mid-line fragment; drop it.
+			startIdx = 1
+		}
+		out = out[:0]
+		for i := len(lines) - 1; i >= startIdx && len(out) < n; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 {
+				continue
+			}
+			var e AuditEntry
+			if err := json.Unmarshal(line, &e); err != nil {
+				continue
+			}
+			// Redact again on read so legacy lines written before v0.6 do not
+			// leak secrets into an AI context through `ulink_audit`.
+			e.Command = redact.String(e.Command)
+			e.Error = redact.String(e.Error)
+			out = append(out, e)
+		}
+		if len(out) >= n || pos == 0 || backscan >= auditTailMaxBackscan {
+			break
+		}
+		// Trailing blank/corrupt lines consumed the newline budget but did
+		// not yield enough valid entries: pull at least one more chunk.
+		needMore = true
 	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]

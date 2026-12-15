@@ -31,10 +31,12 @@ func Normalize(pin string) string {
 // is addressed by IP (the common case), which would otherwise make pin mode
 // unusable for exactly the deployments it exists for.
 func Config(rawURL, pin string) *tls.Config {
-	if strings.TrimSpace(pin) == "" {
+	want := Normalize(pin)
+	if want == "" {
+		// Empty OR separator-only (":::", "   ") pins must mean strict system
+		// verification, never "skip the fingerprint check" while pin mode is on.
 		return &tls.Config{}
 	}
-	want := Normalize(pin)
 	host := HostFromURL(rawURL)
 	return &tls.Config{
 		InsecureSkipVerify: true, // pin mode accepts self-signed certs, then verifies identity below
@@ -51,7 +53,7 @@ func Config(rawURL, pin string) *tls.Config {
 			}
 			sum := sha256.Sum256(leaf.Raw)
 			got := hex.EncodeToString(sum[:])
-			if want != "" && got != want {
+			if got != want {
 				return fmt.Errorf("tls pin mismatch: got %s want %s", got, want)
 			}
 			return nil

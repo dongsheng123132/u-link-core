@@ -23,12 +23,13 @@ cd u-link-core/deploy/relay
 cp .env.example .env
 ```
 
-编辑 `.env`，把两个占位 token 换成随机长字符串：
+编辑 `.env`，把两个占位 token 换成强随机长字符串（建议 `openssl rand -hex 32`；**非回环部署下两者都必须 ≥16 字符、不得是示例占位值、不得相同**，否则 relay 拒绝启动）：
 
 ```ini
-AGENT_TOKEN=<随机长串>        # 只用于「注册为设备」，会分发给每台机器
-CONTROLLER_TOKEN=<随机长串>   # 控制权限，只给运维自己，绝不外发
+AGENT_TOKEN=<32字节随机串>     # 只用于「注册为设备」，会分发给每台机器
+CONTROLLER_TOKEN=<另一条随机串> # 控制权限，只给运维自己，绝不外发
 REQUIRE_DEVICE_KEYS=1          # 强制 Ed25519 设备密钥 + 审批配对码
+STATE_FILE=/data/state.json    # 设备公钥持久化（compose 已挂 relay_data 卷）
 ```
 
 生成证书。**证书名必须覆盖客户端实际拨号的地址**（`subjectAltName`）：
@@ -73,7 +74,7 @@ ulink devices     # 应该能看到对方在线
 - relay 默认监听 `127.0.0.1`；compose 里显式改成 `0.0.0.0` 对外。
 - **非回环监听必须同时启用 TLS 和设备密钥**，否则服务端直接拒绝启动。
 - `REQUIRE_DEVICE_KEYS=0` 只允许在回环调试时用，不能暴露到网络。
-- relay 是无状态的（设备/待审批都在内存），重启后需要重新配对。
+- 设备公钥/吊销会持久化到 `STATE_FILE`（compose 使用 `relay_data` 卷的 `/data/state.json`，0600）；relay 重启后已配对设备免重配。待审批码和在线连接仍在内存。**从旧版（无状态）首次升级时需重新配对一次**，之后才免重配。
 - 详细令牌权限边界见 [SECURITY.md](../../SECURITY.md#token-scope)。
 
 ## 5. 常见故障

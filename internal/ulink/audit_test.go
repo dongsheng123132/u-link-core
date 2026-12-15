@@ -127,3 +127,30 @@ func TestReadAuditTailHugeLinesAndChunkBoundaries(t *testing.T) {
 		t.Fatalf("last command was not parsed intact (len=%d)", len(entries[1].Command))
 	}
 }
+
+func TestReadAuditTailSkipsTrailingGarbageAndBlankLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	for i := 1; i <= 5; i++ {
+		if err := AppendAudit(path, AuditEntry{Action: "run", Device: "dev-" + string(rune('0'+i)), OK: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Blanks + corrupt JSON after the last valid entries must not cause the
+	// reader to return fewer than n valid entries.
+	_, _ = f.WriteString("\n\nnot-json\n{\"broken\":\n\n\n")
+	_ = f.Close()
+	entries, err := ReadAuditTail(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 valid entries despite trailing garbage, got %d", len(entries))
+	}
+	if entries[0].Device != "dev-4" || entries[1].Device != "dev-5" {
+		t.Fatalf("wrong entries: %q, %q", entries[0].Device, entries[1].Device)
+	}
+}

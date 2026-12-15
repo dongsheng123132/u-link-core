@@ -144,3 +144,12 @@ func TestConfigWithPinRejectsHostnameMismatch(t *testing.T) {
 		t.Fatal("a matching pin must not excuse a hostname mismatch")
 	}
 }
+
+func TestConfigRejectsSeparatorOnlyPinAsStrict(t *testing.T) {
+	for _, pin := range []string{":::", "  : :  ", "   "} {
+		cfg := Config("wss://relay.example.com:8900", pin)
+		if cfg.InsecureSkipVerify || cfg.VerifyConnection != nil {
+			t.Fatalf("pin %q normalized to empty but enabled pin mode", pin)
+		}
+	}
+}

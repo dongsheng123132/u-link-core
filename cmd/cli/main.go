@@ -33,7 +33,7 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&token, "token", "", "controller auth token (env: REMOTE_AGENT_TOKEN)")
 	rootCmd.PersistentFlags().StringVar(&tlsPin, "tls-pin", os.Getenv("ULINK_TLS_PIN"), "relay TLS cert SHA-256 fingerprint")
 
-	rootCmd.AddCommand(listCmd(), execCmd(), shellCmd(), pushCmd(), pullCmd(), versionCmd(), upgradeCmd(), watchCmd(), diagnoseCmd())
+	rootCmd.AddCommand(listCmd(), execCmd(), shellCmd(), pushCmd(), pullCmd(), versionCmd(), watchCmd(), diagnoseCmd())
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
@@ -313,134 +313,6 @@ func pushCmd() *cobra.Command {
 			}
 		},
 	}
-}
-
-func upgradeCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "upgrade <device-id> <local-agent-binary>",
-		Short: "[EXPERIMENTAL] Push a new agent binary and atomically restart it (Windows only, untested end-to-end)",
-		Long: `EXPERIMENTAL — verify on a throwaway Windows VM before pointing at a customer.
-
-Pushes the given local agent binary to the device, then runs a
-replacement script that:
-  - finds the currently running agent process and gets its image path
-  - kills it (taskkill /F /IM agent.exe)
-  - moves the new binary into place (overwriting the old one)
-  - relaunches it detached
-
-Known caveats:
-  - Windows-only. The locate command and swap script are cmd.exe / Windows specific.
-  - Hardcoded process name 'agent.exe'. If the customer renamed it, taskkill misses.
-  - The relaunched agent loses its original argv (no -id, no -server, no -token).
-    Only works if those came from environment variables or the agent uses defaults.
-  - 2-second sleep before kill is a best guess; on slow machines the controller
-    may see the response before the kill happens, on fast machines the kill may
-    race the response.
-
-Until we've burned a test machine to verify all of the above, treat this as
-a debugging aid, not a production tool.`,
-		Args: cobra.ExactArgs(2),
-		Run: func(cmd *cobra.Command, args []string) {
-			deviceID := args[0]
-			localBin := args[1]
-
-			c := newClient()
-			defer c.Close()
-
-			// Step 1: locate the running agent on the remote device.
-			fmt.Println("locating agent process on remote...")
-			locate, err := c.Exec(deviceID, locateAgentCommand())
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "locate failed: %v\n", err)
-				os.Exit(1)
-			}
-			currentPath := strings.TrimSpace(locate.Stdout)
-			if currentPath == "" {
-				fmt.Fprintln(os.Stderr, "could not find running agent on the remote — is it actually running?")
-				os.Exit(1)
-			}
-			fmt.Printf("remote agent path: %s\n", currentPath)
-
-			// Step 2: push new binary to a temp path.
-			tmpPath := tempUpgradePath(deviceID, currentPath)
-			fmt.Printf("pushing new binary to %s...\n", tmpPath)
-			pushRes, err := c.PushFile(deviceID, localBin, tmpPath)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "push failed: %v\n", err)
-				os.Exit(1)
-			}
-			if !pushRes.Success {
-				fmt.Fprintf(os.Stderr, "push rejected: %s\n", pushRes.Error)
-				os.Exit(1)
-			}
-
-			// Step 3: launch the swap script. It detaches from the agent
-			// process, sleeps briefly, then kills + replaces + relaunches.
-			fmt.Println("triggering atomic swap on remote...")
-			swap, err := c.Exec(deviceID, swapCommand(currentPath, tmpPath))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "swap dispatch failed: %v\n", err)
-				os.Exit(1)
-			}
-			// We expect the agent to die mid-exec; the result we see here
-			// is best-effort. Don't bail just because exit code is nonzero.
-			if swap.Stdout != "" {
-				fmt.Print(swap.Stdout)
-			}
-			fmt.Println("upgrade dispatched; agent should reconnect with the new version within ~10s")
-			fmt.Println("run 'remote-agent list' to verify the version column updated")
-		},
-	}
-}
-
-// locateAgentCommand returns a command that prints the absolute path of
-// the running agent process. Falls through to nothing if not found.
-//
-// We can't tell the agent's OS at the controller side without first
-// listing devices, so we send a single command line that works on both
-// cmd.exe (Windows) and sh (mac/linux). The trick: cmd.exe runs the
-// "powershell" branch and ignores the rest because of how `&&`/`;` are
-// parsed differently — easier to just send platform-specific upgrades.
-//
-// Instead, we ship two separate command paths and let the CLI pick.
-// But the CLI doesn't know the OS yet at this point; the simplest
-// portable approach is to query OS via list before this function is
-// called. For now we use a heuristic: try Windows first, fall back to
-// unix. See pickedCommand below.
-func locateAgentCommand() string {
-	// powershell that finds the *first* process whose name starts with
-	// "agent" and prints its full Path. On non-Windows this command
-	// wouldn't run, but `upgrade` is only meaningful for Windows clients
-	// today — Mac/Linux customers we'll add when we have any.
-	return `powershell -NoProfile -Command "(Get-Process | Where-Object { $_.Path -ne $null -and $_.ProcessName -like 'agent*' } | Select-Object -First 1).Path"`
-}
-
-// tempUpgradePath returns a remote temp path for the new binary that
-// won't collide with the current one.
-func tempUpgradePath(deviceID, currentPath string) string {
-	// Place next to the current binary so move-across-volumes isn't
-	// needed and ACLs are preserved.
-	dir := currentPath
-	for i := len(dir) - 1; i >= 0; i-- {
-		if dir[i] == '\\' || dir[i] == '/' {
-			dir = dir[:i]
-			break
-		}
-	}
-	return dir + "\\agent.new.exe"
-}
-
-// swapCommand returns a Windows cmd that:
-//  1. spawns a detached cmd that sleeps, kills the running agent,
-//     replaces the file, and relaunches.
-//  2. exits the current exec immediately so the agent's reply still
-//     reaches the controller before the agent dies.
-func swapCommand(currentPath, newPath string) string {
-	// `start "" /B cmd /C "(swap script)"` — start with empty title and
-	// /B so no new window. The script first waits 2s, kills agent.exe,
-	// moves the new file, then relaunches.
-	script := `timeout /T 2 /NOBREAK >nul && taskkill /F /IM agent.exe >nul 2>&1 && move /Y "` + newPath + `" "` + currentPath + `" && start "" "` + currentPath + `"`
-	return `start "" /B cmd /C "` + script + `"`
 }
 
 func shellCmd() *cobra.Command {
