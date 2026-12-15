@@ -53,11 +53,16 @@ type Controller struct {
 	Conn *wsconn.Conn
 }
 
-// pendingEntry stores a pending request with its creation time for TTL cleanup.
+// pendingEntry stores a pending request with its expiry for TTL cleanup.
+// requestType lets the relay synthesize the right terminal error frame if the
+// device disconnects or the entry expires (ExecOpts / PullFile / PushFile all
+// expect different reply types).
 type pendingEntry struct {
-	conn      *wsconn.Conn
-	deviceID  string
-	createdAt time.Time
+	conn        *wsconn.Conn
+	deviceID    string
+	requestType string
+	createdAt   time.Time
+	expiresAt   time.Time
 }
 
 // Hub manages all connected devices and controllers.
@@ -362,6 +367,9 @@ func (h *Hub) RevokeDeviceWithError(id string) (bool, error) {
 	if hadDevice && d != nil && d.Conn != nil {
 		_ = d.Conn.Close()
 	}
+	if hadKey || hadDevice {
+		h.failPendingForDevice(id, "device revoked while request was pending")
+	}
 	log.Printf("Device revoked: %s (key=%v online=%v)", id, hadKey, hadDevice)
 	return hadKey || hadDevice, nil
 }
@@ -396,17 +404,37 @@ func (h *Hub) RegisterDeviceWithKey(id, hostname, os, version, fingerprint strin
 	log.Printf("Device registered: %s (%s, %s, version=%s, key=%s)", id, hostname, os, version, fingerprint)
 }
 
-// RemoveDevice removes a device by connection.
-func (h *Hub) RemoveDevice(conn *wsconn.Conn) {
+// removeDevice evicts the device bound to conn and returns its ID. Callers
+// decide whether to wake pending controllers: a normal agent disconnect
+// should, but a synchronous ForwardToDevice failure is already answered by the
+// handler (notifying too would send two terminal frames for one RequestID).
+func (h *Hub) removeDevice(conn *wsconn.Conn, notifyPending bool) string {
+	var removedID string
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for id, d := range h.devices {
 		if d.Conn == conn {
 			delete(h.devices, id)
-			log.Printf("Device removed: %s", id)
-			return
+			removedID = id
+			break
 		}
 	}
+	h.mu.Unlock()
+	if removedID == "" {
+		return ""
+	}
+	log.Printf("Device removed: %s", removedID)
+	if notifyPending {
+		h.failPendingForDevice(removedID, "device offline: connection closed while request was pending")
+	}
+	return removedID
+}
+
+// RemoveDevice removes a device by connection and fails any in-flight
+// requests addressed to it immediately. Otherwise a controller would wait
+// until its signal timeout (or forever, because heartbeat pongs keep its
+// socket alive) even though the agent connection is gone.
+func (h *Hub) RemoveDevice(conn *wsconn.Conn) {
+	h.removeDevice(conn, true)
 }
 
 // RegisterController registers a CLI controller.
@@ -453,8 +481,10 @@ func (h *Hub) ForwardToDevice(deviceID string, msg protocol.Message) error {
 	if err := device.Conn.WriteJSON(msg); err != nil {
 		// A write deadline means this connection is unusable for all
 		// future writes. Remove only this exact generation so a freshly
-		// reconnected device with the same ID is never evicted.
-		h.RemoveDevice(device.Conn)
+		// reconnected device with the same ID is never evicted. The caller
+		// (handler) answers the just-registered request itself, so do not
+		// also synthesize a pending-failure frame here.
+		h.removeDevice(device.Conn, false)
 		_ = device.Conn.Close()
 		return err
 	}
@@ -463,10 +493,19 @@ func (h *Hub) ForwardToDevice(deviceID string, msg protocol.Message) error {
 
 // RegisterPending maps a request ID to a controller connection and the
 // device it was addressed to, so a different agent cannot inject results.
-func (h *Hub) RegisterPending(requestID, deviceID string, conn *wsconn.Conn) {
+// ttl should cover the exec's own timeout plus a grace period; <=0 uses the
+// legacy five-minute default.
+func (h *Hub) RegisterPending(requestID, deviceID, requestType string, conn *wsconn.Conn, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = pendingTTL
+	}
+	now := time.Now()
 	h.pendingMu.Lock()
 	defer h.pendingMu.Unlock()
-	h.pending[requestID] = &pendingEntry{conn: conn, deviceID: deviceID, createdAt: time.Now()}
+	h.pending[requestID] = &pendingEntry{
+		conn: conn, deviceID: deviceID, requestType: requestType,
+		createdAt: now, expiresAt: now.Add(ttl),
+	}
 }
 
 // UnregisterPending removes a pending entry without forwarding —
@@ -517,20 +556,82 @@ func isTerminal(msg protocol.Message) bool {
 	return false
 }
 
-// cleanupPending removes expired pending entries every minute.
+// pendingFailureMessage builds the terminal reply type the waiting controller
+// expects for this request kind.
+func pendingFailureMessage(entry *pendingEntry, reason string) protocol.Message {
+	msg := protocol.Message{RequestID: "", DeviceID: entry.deviceID, Error: reason}
+	switch entry.requestType {
+	case protocol.TypeFilePull:
+		msg.Type = protocol.TypeFilePullChunk
+		msg.EOF = true
+	case protocol.TypeFilePush:
+		msg.Type = protocol.TypeFilePushAck
+		msg.Success = false
+	default:
+		msg.Type = protocol.TypeResult
+		msg.ExitCode = -1
+		msg.Stderr = reason
+	}
+	return msg
+}
+
+func writePendingFailure(entry *pendingEntry, requestID, reason string) {
+	if entry == nil || entry.conn == nil {
+		return
+	}
+	msg := pendingFailureMessage(entry, reason)
+	msg.RequestID = requestID
+	if err := entry.conn.WriteJSON(msg); err != nil {
+		log.Printf("Failed to deliver pending failure for req=%s: %v", requestID, err)
+	}
+}
+
+// failPendingForDevice removes all pending entries for deviceID and wakes the
+// waiting controllers with a terminal error frame.
+func (h *Hub) failPendingForDevice(deviceID, reason string) {
+	type expiredReq struct {
+		id    string
+		entry *pendingEntry
+	}
+	var failed []expiredReq
+	h.pendingMu.Lock()
+	for id, entry := range h.pending {
+		if entry.deviceID == deviceID {
+			failed = append(failed, expiredReq{id: id, entry: entry})
+			delete(h.pending, id)
+		}
+	}
+	h.pendingMu.Unlock()
+	for _, f := range failed {
+		log.Printf("Pending request failed (%s): %s", f.id, reason)
+		writePendingFailure(f.entry, f.id, reason)
+	}
+}
+
+// cleanupPending removes expired pending entries every minute and wakes their
+// controllers so no request can hang until the client-side deadline.
 func (h *Hub) cleanupPending() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
-		h.pendingMu.Lock()
+		type expiredReq struct {
+			id    string
+			entry *pendingEntry
+		}
+		var expired []expiredReq
 		now := time.Now()
+		h.pendingMu.Lock()
 		for id, entry := range h.pending {
-			if now.Sub(entry.createdAt) > pendingTTL {
+			if now.After(entry.expiresAt) {
+				expired = append(expired, expiredReq{id: id, entry: entry})
 				delete(h.pending, id)
-				log.Printf("Pending request expired: %s", id)
 			}
 		}
 		h.pendingMu.Unlock()
+		for _, e := range expired {
+			log.Printf("Pending request expired: %s", e.id)
+			writePendingFailure(e.entry, e.id, "relay pending request expired")
+		}
 	}
 }
 

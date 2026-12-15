@@ -189,3 +189,66 @@ func TestHubRestartPreservesDeviceKeysWithoutReEnroll(t *testing.T) {
 		t.Fatal("revoked device must not register without a fresh pairing code")
 	}
 }
+
+// A reconnect challenge is not an authorization to resurrect a key that was
+// revoked while the proof was in flight.
+func TestRevokeDuringReconnectChallengeCannotRebind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	priv, pub, err := devicekey.LoadOrCreate(filepath.Join(t.TempDir(), "device.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := devicekey.PublicBase64(pub)
+
+	store, err := NewKeyStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub("agent", "controller")
+	hub.SetRequireDeviceKeys(true)
+	if err := hub.AttachStore(store); err != nil {
+		t.Fatal(err)
+	}
+	url := startAgentServer(t, hub)
+	registerNewDeviceForStoreTest(t, hub, url, priv, pubB64)
+
+	// Start a reconnect: register (no code) → receive challenge.
+	raw := dialAgent(t, url)
+	if err := raw.WriteJSON(protocol.Message{
+		Type: protocol.TypeRegister, DeviceID: "pc-persist", Hostname: "host",
+		OS: "linux", Version: "test", PublicKey: pubB64,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	challenge := readType(t, raw, protocol.TypeRegisterChallenge)
+
+	// Operator revokes after the challenge was issued but before proof arrives.
+	if ok, err := hub.RevokeDeviceWithError("pc-persist"); err != nil || !ok {
+		t.Fatalf("revoke: ok=%v err=%v", ok, err)
+	}
+
+	sig := devicekey.SignMessage(priv, devicekey.RegisterMessage("pc-persist", challenge.Nonce))
+	if err := raw.WriteJSON(protocol.Message{
+		Type: protocol.TypeRegisterProof, DeviceID: "pc-persist",
+		PublicKey: pubB64, Nonce: challenge.Nonce, Signature: sig,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readType(t, raw, protocol.TypeRegisterResult); got.Success {
+		t.Fatal("revoked device was re-bound by an in-flight reconnect proof")
+	}
+	if _, ok := hub.DeviceKey("pc-persist"); ok {
+		t.Fatal("revoked key is present in memory after proof")
+	}
+	store2, err := NewKeyStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store2.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded["pc-persist"]; ok {
+		t.Fatal("revoked key was written back to state.json")
+	}
+}

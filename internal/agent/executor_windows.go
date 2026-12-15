@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -48,6 +49,25 @@ func buildCmdShell(ctx context.Context, command, shell string) *exec.Cmd {
 // default runner.
 func buildCmd(ctx context.Context, command string) *exec.Cmd {
 	return buildCmdShell(ctx, command, "")
+}
+
+// configureCommandTree makes context cancellation kill the whole process
+// tree. exec.CommandContext alone kills only the outer shell; on Windows a
+// nested powershell/cmd/build tool can survive and hold pipe handles.
+// taskkill /T /F is the built-in tree kill, and WaitDelay bounds Wait even if
+// taskkill itself is unavailable.
+func configureCommandTree(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		kill := winhide.Apply(exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)))
+		if err := kill.Run(); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = processWaitDelay
 }
 
 // buildCmdPowerShell pipes the command into powershell.exe via stdin,

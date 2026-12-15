@@ -41,6 +41,7 @@ func TestValidateRelaySecurity(t *testing.T) {
 		{"short agent token non-loopback", "0.0.0.0", shortAgent, longCtl, true, "cert.pem", "key.pem", true},
 		{"short controller token non-loopback", "0.0.0.0", longAgent, shortCtl, true, "cert.pem", "key.pem", true},
 		{"placeholder agent token non-loopback", "0.0.0.0", "replace-with-a-long-random-agent-token", longCtl, true, "cert.pem", "key.pem", true},
+		{"identical tokens rejected", "127.0.0.1", longAgent, longAgent, true, "", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

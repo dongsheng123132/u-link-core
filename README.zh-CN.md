@@ -123,7 +123,7 @@ ulink mcp                                   # 向 Claude Code / DSH / Codex 暴�
 | 命令 | 作用 |
 |---|---|
 | `ulink devices` | 列出在线设备（带公钥指纹） |
-| `ulink run <dev> -- <cmd>` | 执行命令；`--json` 给 agent 用；退出码=远端退出码；`--timeout-sec` 默认 120；`--max-output-bytes` 默认 64 KiB（保留头尾并带 `truncated`/`total_bytes`） |
+| `ulink run <dev> -- <cmd>` | 执行命令；`--json` 给 agent 用；远端非 0 统一映射为本地退出 6；`--timeout-sec` 默认 120；`--max-output-bytes` 默认 64 KiB（保留头尾并带 `truncated`/`total_bytes`） |
 | `ulink screenshot <dev>` | 远端截一屏并拉回本地 |
 | `ulink type <dev> --text "..."` | 往远端焦点窗口粘贴（实验性） |
 | `ulink push <dev> <local> <remote>` | 上传文件（≤32 MiB，受 agent `file_roots` 限制） |

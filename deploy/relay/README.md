@@ -38,7 +38,6 @@ docker run --rm -v "$RELAY_VOL":/data -v "$PWD":/backup alpine \
 Pending enrollment codes and live connections are intentionally not persisted.
 Upgrading an older memory-only relay requires one re-pair per device; after that
 the bindings survive restarts.
-```
 
 Point agents at `wss://<host>:8900` and the operator CLI at the same URL with
 `CONTROLLER_TOKEN`.

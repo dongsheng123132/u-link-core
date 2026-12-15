@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -193,7 +194,7 @@ func (c *Client) ExecOpts(deviceID, command string, opts ExecOptions) (*protocol
 		return nil, err
 	}
 
-	resp, err := c.waitForResponse(reqID, protocol.TypeResult)
+	resp, err := c.waitForResponseDeadline(reqID, protocol.TypeResult, execResponseDeadline(opts))
 	if err != nil {
 		return nil, err
 	}
@@ -529,22 +530,65 @@ func (c *Client) RevokeDevice(deviceID string) error {
 	}
 }
 
+// execResponseDeadline bounds the whole wait for an exec result. The relay
+// keeps its pending map for timeout_sec+60s and the agent enforces timeout_sec
+// itself; this +30s grace is the client-side last line of defence against a
+// lost relay pending entry (e.g. old agent or a dropped connection) leaving an
+// MCP session blocked forever while heartbeat pongs keep the socket alive.
+// Variable so tests can shorten the grace without waiting 30s.
+var execResponseGrace = 30 * time.Second
+
+func execResponseDeadline(opts ExecOptions) time.Time {
+	sec := opts.TimeoutSec
+	if sec <= 0 {
+		sec = 300 // legacy agent default
+	}
+	if sec > 86400 {
+		sec = 86400
+	}
+	return time.Now().Add(time.Duration(sec)*time.Second + execResponseGrace)
+}
+
 func (c *Client) waitForResponse(reqID, expectType string) (*protocol.Message, error) {
-	_ = c.rawConn.SetReadDeadline(time.Now().Add(peerReadTimeout))
+	return c.waitForResponseDeadline(reqID, expectType, time.Time{})
+}
+
+// waitForResponseDeadline waits for a matching response. A zero deadline keeps
+// the historical per-read idle timeout; a non-zero deadline bounds the entire
+// wait even when heartbeat pongs keep arriving.
+func (c *Client) waitForResponseDeadline(reqID, expectType string, deadline time.Time) (*protocol.Message, error) {
+	timeoutErr := func() error {
+		return fmt.Errorf("timeout waiting for %s response", expectType)
+	}
 	for {
+		readDeadline := time.Now().Add(peerReadTimeout)
+		bounded := false
+		if !deadline.IsZero() && deadline.Before(readDeadline) {
+			readDeadline = deadline
+			bounded = true
+		}
+		_ = c.rawConn.SetReadDeadline(readDeadline)
 		_, data, err := c.rawConn.ReadMessage()
 		if err != nil {
+			if bounded {
+				if errors.Is(err, os.ErrDeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
+					return nil, timeoutErr()
+				}
+			}
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return nil, timeoutErr()
+			}
 			return nil, err
 		}
-		_ = c.rawConn.SetReadDeadline(time.Now().Add(peerReadTimeout))
 
 		var resp protocol.Message
 		if err := json.Unmarshal(data, &resp); err != nil {
 			continue
 		}
-
-		// Heartbeat pong from the server — ignore and keep waiting.
 		if resp.Type == protocol.TypePong {
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return nil, timeoutErr()
+			}
 			continue
 		}
 		if resp.Type == expectType && resp.RequestID == reqID {

@@ -260,3 +260,23 @@ func TestExecuteWithOptionsTimeout(t *testing.T) {
 		t.Fatalf("stderr missing timeout notice: %q", r.Stderr)
 	}
 }
+
+func TestExecuteWithOptionsTimeoutKillsChildTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell pipeline used for process-tree regression")
+	}
+	// The shell forks sleep; killing only the shell would leave sleep holding
+	// stdout/stderr open and cmd.Wait would block until sleep exits (5s+).
+	start := time.Now()
+	r := ExecuteWithOptions("sleep 10; echo after", "", 300*time.Millisecond, 4096)
+	elapsed := time.Since(start)
+	if !r.TimedOut {
+		t.Fatalf("expected TimedOut=true, stderr=%q", r.Stderr)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("compound command timeout blocked for %v; child tree was not killed", elapsed)
+	}
+	if r.ExitCode == 0 {
+		t.Fatalf("timed-out command reported exit 0")
+	}
+}

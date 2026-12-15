@@ -117,6 +117,15 @@ printf 'u-link-e2e-payload-%s\n' "$(date +%s)" > "$WORK/push-src.txt"
   "$WORK/remote/e2e-pushed.txt" "$WORK/pull-dst.txt" > "$WORK/pull.log" 2>&1 || fail "pull failed"
 cmp "$WORK/push-src.txt" "$WORK/pull-dst.txt" || fail "push/pull content differs"
 
+echo "== file roots negative: push outside allowed roots is rejected =="
+set +e
+"$UL" --relay "ws://127.0.0.1:$PORT" --token "$CTL_TOKEN" --json push e2e-device \
+  "$WORK/push-src.txt" "/etc/ulink-e2e-outside-$$.txt" > "$WORK/push-outside.json" 2>&1
+RC=$?
+set -e
+[ "$RC" -ne 0 ] || fail "push outside file roots unexpectedly succeeded"
+grep -q "outside allowed file roots" "$WORK/push-outside.json" || fail "missing file-roots rejection message"
+
 echo "== output cap (200 KiB output) =="
 "$UL" --relay "ws://127.0.0.1:$PORT" --token "$CTL_TOKEN" --json run e2e-device \
   -- "yes 0123456789 | head -c 200000" > "$WORK/trunc.json" 2>&1 || fail "large output run failed"
@@ -132,11 +141,11 @@ assert "truncated" in d["stdout"]
 print("   truncated: total_bytes=%s kept_stdout=%s" % (d["total_bytes"], len(d["stdout"])))
 PY
 
-echo "== timeout_sec=2 on sleep 20 =="
+echo "== timeout_sec=2 on compound child process tree =="
 START_TS="$(python3 -c 'import time; print(time.time())')"
 set +e
 "$UL" --relay "ws://127.0.0.1:$PORT" --token "$CTL_TOKEN" --json run e2e-device \
-  --timeout-sec 2 -- "sleep 20" > "$WORK/timeout.json" 2> "$WORK/timeout.err"
+  --timeout-sec 2 -- "sleep 20; echo after-timeout" > "$WORK/timeout.json" 2> "$WORK/timeout.err"
 RC=$?
 set -e
 ELAPSED="$(python3 - "$START_TS" <<'PY'
@@ -189,17 +198,20 @@ if grep -q "$AUDIT_SECRET" "$ULINK_HOME/audit.jsonl" 2>/dev/null; then
 fi
 grep -q '"action":"run"' "$ULINK_HOME/audit.jsonl" 2>/dev/null || fail "audit entry missing"
 
-echo "== MCP stdio: tools + devices + run over one connection =="
+echo "== MCP stdio: tools + devices + run + doctor + push/pull =="
 {
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
   printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ulink_devices","arguments":{}}}'
   printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ulink_run","arguments":{"device":"e2e-device","command":"echo mcp-e2e-ok"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ulink_doctor","arguments":{}}}'
+  printf '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ulink_push","arguments":{"device":"e2e-device","local_path":"%s","remote_path":"%s"}}}\n' "$WORK/push-src.txt" "$WORK/remote/mcp-pushed.txt"
+  printf '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ulink_pull","arguments":{"device":"e2e-device","remote_path":"%s","local_path":"%s"}}}\n' "$WORK/remote/mcp-pushed.txt" "$WORK/mcp-pulled.txt"
 } | "$UL" --relay "ws://127.0.0.1:$PORT" --token "$CTL_TOKEN" mcp > "$WORK/mcp.jsonl" 2> "$WORK/mcp.err" || fail "mcp command failed"
-python3 - "$WORK/mcp.jsonl" <<'PY' || fail "MCP assertion failed"
+python3 - "$WORK/mcp.jsonl" "$WORK/push-src.txt" <<'PY' || fail "MCP assertion failed"
 import json, sys
 lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-assert len(lines) == 4, len(lines)
+assert len(lines) == 7, len(lines)
 tools = lines[1]["result"]["tools"]
 names = {t["name"] for t in tools}
 assert len(names) == 8, sorted(names)
@@ -208,7 +220,17 @@ dev_text = lines[2]["result"]["content"][0]["text"]
 assert "e2e-device" in dev_text
 run_text = lines[3]["result"]["content"][0]["text"]
 assert "mcp-e2e-ok" in run_text and "exit_code=0" in run_text, run_text
+doc = lines[4]["result"]
+assert not doc.get("isError"), doc
+doc_json = json.loads(doc["content"][0]["text"])
+assert doc_json.get("ok") is True and doc_json.get("relay_ok") is True, doc_json
+for n in (5, 6):
+    r = lines[n]["result"]
+    assert not r.get("isError"), r
+    data = json.loads(r["content"][0]["text"])
+    assert data.get("bytes", 0) == len(open(sys.argv[2], "rb").read()), data
 PY
+cmp "$WORK/push-src.txt" "$WORK/mcp-pulled.txt" || fail "MCP push/pull content differs"
 
 if [ "$(uname -s)" = "Darwin" ] || [ "${E2E_SCREENSHOT:-0}" = "1" ]; then
   echo "== MCP screenshot: JPEG image block, capped =="
@@ -270,4 +292,4 @@ if "$UL" --relay "ws://127.0.0.1:$PORT" --token "$CTL_TOKEN" devices 2>/dev/null
   fail "revoked device is online without a new approval"
 fi
 
-echo "PASS: token gate + pairing + run + push/pull + output cap + timeout + offline code + MCP + durable restart + durable revoke"
+echo "PASS: token gate + pairing + run + push/pull + file-roots negative + output cap + timeout tree + offline code + MCP tools/files/doctor + audit redaction + durable restart + durable revoke"

@@ -154,6 +154,12 @@ func RunWithOptions(cfg *Config, session, device, command string, opts RunOption
 // and MCPServer's persistent connection.
 func runOnClient(c *cli.Client, session, device, command string, opts RunOptions) (*RunResult, error) {
 	opts = normalizeRunOptions(opts)
+	if device == "" {
+		return nil, &Err{Code: "usage", Message: "device is required", Hint: "run `ulink devices`"}
+	}
+	if command == "" {
+		return nil, &Err{Code: "usage", Message: "command is required", Hint: "usage: ulink run <device> -- <command>"}
+	}
 	start := time.Now()
 	msg, err := c.ExecOpts(device, command, cli.ExecOptions{
 		Shell:          opts.Shell,

@@ -146,7 +146,7 @@ ulink mcp                                   # expose 8 tools to Claude Code / DS
 | Command | What it does |
 |---|---|
 | `ulink devices` | list online devices (with public-key fingerprint) |
-| `ulink run <dev> -- <cmd>` | run a command; `--json` for agents; exit code = remote exit code; `--timeout-sec` default 120; `--max-output-bytes` default 64 KiB (head+tail + `truncated`/`total_bytes`) |
+| `ulink run <dev> -- <cmd>` | run a command; `--json` for agents; a remote non-zero exit is reported as local exit code 6; `--timeout-sec` default 120; `--max-output-bytes` default 64 KiB (head+tail + `truncated`/`total_bytes`) |
 | `ulink screenshot <dev>` | capture one frame on the device and pull it back |
 | `ulink type <dev> --text "..."` | paste text into the focused window (experimental) |
 | `ulink push <dev> <local> <remote>` | upload a file (`<=32 MiB`, agent `file_roots` enforced) |

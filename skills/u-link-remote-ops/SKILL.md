@@ -26,7 +26,7 @@ ulink devices         # 在线设备（带公钥指纹）
 ## 常用命令
 
 ```bash
-ulink run <dev> -- "hostname"                          # 跑命令（远端退出码即本地退出码）
+ulink run <dev> -- "hostname"                          # 跑命令（远端非 0 统一映射为本地退出 6）
 ulink --json run <dev> -- "npm test"                   # 给 agent 用：结构化输出
 ulink screenshot <dev> --out shot.png                  # 抓一屏（agent 的“眼睛”，单帧）
 ulink type <dev> --text "hello"                        # 往焦点窗口粘贴（实验性，不要输入密码）

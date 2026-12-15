@@ -193,7 +193,7 @@ func mcpTools() []mcpTool {
 			Name:        "ulink_audit",
 			Description: "Read the local U-Link audit log (JSONL) tail. Every remote action is recorded here; command/error fields are redacted.",
 			InputSchema: obj(map[string]any{
-				"limit": map[string]any{"type": "number", "description": "How many entries to return (default 20)"},
+				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxAuditTail, "description": "How many entries to return (default 20, max 1000)"},
 			}),
 		},
 		{
@@ -286,7 +286,13 @@ func (s *MCPServer) readWithRetryLocked(op func(*cli.Client) error) error {
 	if reconnErr != nil {
 		return opErr
 	}
-	return op(c2)
+	if retryErr := op(c2); retryErr != nil {
+		// Do not leave a second broken connection behind for a following
+		// side-effecting tool (which deliberately does not auto-retry).
+		s.closeClientLocked()
+		return retryErr
+	}
+	return nil
 }
 
 func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, error) {
@@ -322,6 +328,12 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 		if err != nil {
 			return mcpToolResult{}, err
 		}
+		if strings.TrimSpace(device) == "" {
+			return mcpToolResult{}, &Err{Code: "usage", Message: "device is required", Hint: "run ulink_devices first"}
+		}
+		if strings.TrimSpace(command) == "" {
+			return mcpToolResult{}, &Err{Code: "usage", Message: "command is required", Hint: "provide the command to run on the remote machine"}
+		}
 		c, err := s.ensureClientLocked()
 		if err != nil {
 			return mcpToolResult{}, err
@@ -330,7 +342,9 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 		res, runErr := runOnClient(c, session, device, command, RunOptions{Shell: shell, TimeoutSec: timeoutSec, MaxOutputBytes: maxOut})
 		dur := time.Since(start).Milliseconds()
 		if runErr != nil {
-			s.closeClientLocked()
+			if !isUsageError(runErr) {
+				s.closeClientLocked()
+			}
 			e := ClassifyError(runErr)
 			_ = AppendAudit(s.Cfg.AuditPath, AuditEntry{
 				Time: time.Now().UTC(), Session: session, Action: "run", Device: device,
@@ -345,9 +359,9 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 		return textResult(formatRunResult(res), res.ExitCode != 0), nil
 
 	case "ulink_audit":
-		limit := 20
-		if v, ok := args["limit"].(float64); ok && v > 0 {
-			limit = int(v)
+		limit, err := argInt(args, "limit", 20, 1, maxAuditTail)
+		if err != nil {
+			return mcpToolResult{}, err
 		}
 		entries, err := ReadAuditTail(s.Cfg.AuditPath, limit)
 		if err != nil {
@@ -362,12 +376,20 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 	case "ulink_type":
 		device, _ := args["device"].(string)
 		text, _ := args["text"].(string)
+		if strings.TrimSpace(device) == "" {
+			return mcpToolResult{}, &Err{Code: "usage", Message: "device is required"}
+		}
+		if strings.TrimSpace(text) == "" {
+			return mcpToolResult{}, &Err{Code: "usage", Message: "text is required"}
+		}
 		c, err := s.ensureClientLocked()
 		if err != nil {
 			return mcpToolResult{}, err
 		}
 		if err := typeTextWithClient(c, s.Cfg, s.Session, device, text); err != nil {
-			s.closeClientLocked()
+			if !isUsageError(err) {
+				s.closeClientLocked()
+			}
 			return mcpToolResult{}, err
 		}
 		data, _ := json.Marshal(map[string]any{"device": device, "typed": len(text)})
@@ -383,7 +405,9 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 		}
 		res, pushErr := PushFileWithClient(c, s.Cfg, s.Session, device, localPath, remotePath)
 		if pushErr != nil {
-			s.closeClientLocked()
+			if !isUsageError(pushErr) {
+				s.closeClientLocked()
+			}
 			return mcpToolResult{}, pushErr
 		}
 		data, _ := json.Marshal(res)
@@ -399,7 +423,9 @@ func (s *MCPServer) callTool(name string, args map[string]any) (mcpToolResult, e
 		}
 		res, pullErr := PullFileWithClient(c, s.Cfg, s.Session, device, remotePath, localPath)
 		if pullErr != nil {
-			s.closeClientLocked()
+			if !isUsageError(pullErr) {
+				s.closeClientLocked()
+			}
 			return mcpToolResult{}, pullErr
 		}
 		data, _ := json.Marshal(res)
@@ -443,6 +469,13 @@ func (s *MCPServer) toolScreenshotLocked(args map[string]any) (mcpToolResult, er
 		s.closeClientLocked()
 		return mcpToolResult{}, capErr
 	}
+	st, err := os.Stat(res.LocalPath)
+	if err != nil {
+		return mcpToolResult{}, fmt.Errorf("stat captured screenshot: %w", err)
+	}
+	if st.Size() > maxScreenshotInputBytes {
+		return mcpToolResult{}, fmt.Errorf("captured screenshot too large: %d bytes (max %d)", st.Size(), maxScreenshotInputBytes)
+	}
 	pngBytes, err := os.ReadFile(res.LocalPath)
 	if err != nil {
 		return mcpToolResult{}, fmt.Errorf("read captured screenshot: %w", err)
@@ -457,9 +490,10 @@ func (s *MCPServer) toolScreenshotLocked(args map[string]any) (mcpToolResult, er
 				return mcpToolResult{}, fmt.Errorf("create save_path dir: %w", err)
 			}
 		}
-		if err := os.WriteFile(savePath, shot.JPEG, 0o644); err != nil {
+		if err := os.WriteFile(savePath, shot.JPEG, 0o600); err != nil {
 			return mcpToolResult{}, fmt.Errorf("write save_path: %w", err)
 		}
+		_ = os.Chmod(savePath, 0o600)
 	}
 	meta := map[string]any{
 		"device": device, "os": res.OS,
@@ -567,6 +601,14 @@ func argInt(args map[string]any, key string, def, min, max int) (int, error) {
 		return 0, fmt.Errorf("%s must be between %d and %d", key, min, max)
 	}
 	return i, nil
+}
+
+// isUsageError reports whether err is a local argument/usage problem rather
+// than a transport failure. Such errors must not tear down a healthy MCP
+// connection just because the model sent a bad argument.
+func isUsageError(err error) bool {
+	var e *Err
+	return errors.As(err, &e) && (e.Code == "usage" || e.Code == "bad_args")
 }
 
 func textResult(text string, isError bool) mcpToolResult {

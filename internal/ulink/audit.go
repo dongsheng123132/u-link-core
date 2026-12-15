@@ -45,10 +45,17 @@ func AppendAudit(path string, e AuditEntry) error {
 	return json.NewEncoder(f).Encode(e)
 }
 
+// maxAuditTail bounds a single audit read so an AI-supplied limit cannot
+// allocate an unbounded in-memory slice.
+const maxAuditTail = 1000
+
 // ReadAuditTail returns the last n entries in file order.
 func ReadAuditTail(path string, n int) ([]AuditEntry, error) {
 	if n <= 0 {
 		n = 50
+	}
+	if n > maxAuditTail {
+		n = maxAuditTail
 	}
 	f, err := os.Open(path)
 	if err != nil {

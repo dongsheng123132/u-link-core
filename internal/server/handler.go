@@ -42,16 +42,36 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+// pendingTTLForMessage keeps a pending request alive for the exec's own
+// timeout plus a 60s grace. Without this, a controller asking for a 600s
+// command would lose its pending routing entry (and any reply) after the
+// legacy five-minute sweep.
+func pendingTTLForMessage(msg protocol.Message) time.Duration {
+	if msg.Type == protocol.TypeExec && msg.TimeoutSec > 0 {
+		sec := msg.TimeoutSec
+		if sec > 86400 {
+			sec = 86400
+		}
+		ttl := time.Duration(sec)*time.Second + 60*time.Second
+		if ttl < pendingTTL {
+			ttl = pendingTTL
+		}
+		return ttl
+	}
+	return pendingTTL
+}
+
 // pendingRegister is per-connection state between TypeRegister and
 // TypeRegisterProof.  It never leaves the handler goroutine.
 type pendingRegister struct {
-	deviceID  string
-	hostname  string
-	os        string
-	version   string
-	publicKey string
-	nonce     string
-	expiresAt time.Time
+	deviceID     string
+	hostname     string
+	os           string
+	version      string
+	publicKey    string
+	nonce        string
+	expiresAt    time.Time
+	alreadyBound bool
 }
 
 // Handler holds the WebSocket handler logic.
@@ -153,13 +173,14 @@ func (h *Handler) beginRegistration(conn *wsconn.Conn, msg protocol.Message, rem
 	}
 	nonce := hex.EncodeToString(raw[:])
 	pending := &pendingRegister{
-		deviceID:  msg.DeviceID,
-		hostname:  msg.Hostname,
-		os:        msg.OS,
-		version:   msg.Version,
-		publicKey: publicKey,
-		nonce:     nonce,
-		expiresAt: time.Now().Add(2 * time.Minute),
+		deviceID:     msg.DeviceID,
+		hostname:     msg.Hostname,
+		os:           msg.OS,
+		version:      msg.Version,
+		publicKey:    publicKey,
+		nonce:        nonce,
+		expiresAt:    time.Now().Add(2 * time.Minute),
+		alreadyBound: bound,
 	}
 	_ = conn.WriteJSON(protocol.Message{
 		Type:     protocol.TypeRegisterChallenge,
@@ -184,8 +205,17 @@ func (h *Handler) finishRegistration(conn *wsconn.Conn, pending *pendingRegister
 	if !devicekey.VerifyMessage(pending.publicKey, expected, msg.Signature) {
 		return fmt.Errorf("invalid registration signature")
 	}
-	if err := h.hub.BindDeviceKey(pending.deviceID, pending.publicKey); err != nil {
-		return err
+	if pending.alreadyBound {
+		// A reconnect challenge does not grant authority to re-bind a key
+		// that an operator revoked while the proof was in flight.
+		key, ok := h.hub.DeviceKey(pending.deviceID)
+		if !ok || key != pending.publicKey {
+			return fmt.Errorf("device %s was revoked; a new pairing code is required", pending.deviceID)
+		}
+	} else {
+		if err := h.hub.BindDeviceKey(pending.deviceID, pending.publicKey); err != nil {
+			return err
+		}
 	}
 	pub, _ := devicekey.DecodePublic(pending.publicKey)
 	fingerprint := devicekey.Fingerprint(pub)
@@ -454,7 +484,7 @@ func (h *Handler) HandleController(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[req=%s] pull device=%s path=%q",
 					msg.RequestID, msg.DeviceID, msg.FilePath)
 			}
-			h.hub.RegisterPending(msg.RequestID, msg.DeviceID, conn)
+			h.hub.RegisterPending(msg.RequestID, msg.DeviceID, msg.Type, conn, pendingTTLForMessage(msg))
 			if err := h.hub.ForwardToDevice(msg.DeviceID, msg); err != nil {
 				// Forward failed (device offline etc.) — drop the pending
 				// entry now so it doesn't sit until the 5-minute TTL sweep.
@@ -502,7 +532,7 @@ func (h *Handler) HandleController(w http.ResponseWriter, r *http.Request) {
 				})
 				continue
 			}
-			h.hub.RegisterPending(msg.RequestID, msg.DeviceID, conn)
+			h.hub.RegisterPending(msg.RequestID, msg.DeviceID, msg.Type, conn, pendingTTLForMessage(msg))
 			if err := h.hub.ForwardToDevice(msg.DeviceID, msg); err != nil {
 				h.hub.UnregisterPending(msg.RequestID)
 				conn.WriteJSON(protocol.Message{

@@ -17,6 +17,7 @@ const (
 	maxScreenshotBytes        = 1536 * 1024 // 1.5 MiB
 	maxScreenshotDimension    = 8192
 	maxScreenshotPixels       = 40_000_000
+	maxScreenshotInputBytes   = 64 * 1024 * 1024
 )
 
 // ScreenshotImage is a bounded JPEG representation of a captured PNG.
@@ -79,12 +80,20 @@ func compressScreenshotPNG(pngBytes []byte, maxWidth, quality int) (*ScreenshotI
 	}
 
 	targetW, targetH := scaledSize(origW, origH, maxWidth)
+	// Cache the scaled bitmap: reducing JPEG quality must not redo the
+	// (relatively expensive) bilinear resize each iteration.
+	var cached image.Image
+	cachedW, cachedH := -1, -1
 	// Try the requested quality first, then progressively lower quality.
 	// The final fallback shrinks dimensions if noise-like content cannot fit.
 	for attempt := 0; attempt < 12; attempt++ {
 		img := src
 		if targetW != origW || targetH != origH {
-			img = scaleBilinear(src, targetW, targetH)
+			if cached == nil || cachedW != targetW || cachedH != targetH {
+				cached = scaleBilinear(src, targetW, targetH)
+				cachedW, cachedH = targetW, targetH
+			}
+			img = cached
 		}
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {

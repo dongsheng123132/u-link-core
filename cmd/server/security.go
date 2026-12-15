@@ -57,6 +57,9 @@ func validateRelaySecurity(listenHost, agentToken, controllerToken string, requi
 	if err := validateToken("CONTROLLER_TOKEN", controllerToken, !loopback); err != nil {
 		return err
 	}
+	if strings.TrimSpace(agentToken) == strings.TrimSpace(controllerToken) {
+		return fmt.Errorf("AGENT_TOKEN and CONTROLLER_TOKEN must be different values")
+	}
 	if loopback {
 		return nil
 	}

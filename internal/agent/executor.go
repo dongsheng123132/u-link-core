@@ -11,7 +11,12 @@ import (
 	"github.com/dongsheng123132/remote-agent/internal/outcap"
 )
 
-const defaultTimeout = 5 * time.Minute
+const (
+	defaultTimeout = 5 * time.Minute
+	// processWaitDelay bounds how long Wait blocks after the context fires
+	// when a killed child leaves grandchildren holding stdout/stderr pipes.
+	processWaitDelay = 2 * time.Second
+)
 
 // ExecResult holds the result of a buffered (non-streaming) command execution.
 type ExecResult struct {
@@ -71,6 +76,7 @@ func ExecuteWithOptions(command, shell string, timeout time.Duration, maxOutput 
 	defer cancel()
 
 	cmd := buildCmdShell(ctx, command, shell)
+	configureCommandTree(cmd)
 	outBuf := outcap.NewBuffer(perStream)
 	errBuf := outcap.NewBuffer(perStream)
 	cmd.Stdout = outBuf
@@ -123,6 +129,7 @@ func RunStream(ctx context.Context, command, shell string) (
 	err error,
 ) {
 	cmd := buildCmdShell(ctx, command, shell)
+	configureCommandTree(cmd)
 
 	stdoutPipe, perr := cmd.StdoutPipe()
 	if perr != nil {

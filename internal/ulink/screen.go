@@ -54,7 +54,7 @@ func newScreenHint() string {
 func screenCaptureCommand(osName, remoteHint string) (command, shell string) {
 	switch osName {
 	case "darwin":
-		return fmt.Sprintf(`p="$HOME/%s"; screencapture -x -t png "$p" 2>&1; echo "$p"`, remoteHint), ""
+		return fmt.Sprintf(`p="$HOME/%s"; screencapture -x -t png "$p" && echo "$p"`, remoteHint), ""
 	case "windows":
 		ps := fmt.Sprintf(`$p = Join-Path $env:TEMP '%s'
 Add-Type -AssemblyName System.Windows.Forms
@@ -68,7 +68,7 @@ $g.Dispose(); $bmp.Dispose()
 Write-Output $p`, remoteHint)
 		return ps, "powershell"
 	default: // linux
-		return fmt.Sprintf(`p="$HOME/%s"; import -window root "$p" 2>/dev/null || gnome-screenshot -f "$p" 2>/dev/null || scrot "$p" 2>/dev/null; echo "$p"`, remoteHint), ""
+		return fmt.Sprintf(`p="$HOME/%s"; (import -window root "$p" || gnome-screenshot -f "$p" || scrot "$p") && echo "$p"`, remoteHint), ""
 	}
 }
 
