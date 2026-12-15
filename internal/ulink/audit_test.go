@@ -98,3 +98,32 @@ func TestAppendAuditRedactsSecretsAndLegacyRead(t *testing.T) {
 		t.Fatalf("legacy audit line was not redacted on read: %q", entries[1].Command)
 	}
 }
+
+func TestReadAuditTailHugeLinesAndChunkBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	// Five entries whose command is much larger than auditTailChunk, so a
+	// naive tail read would land mid-line or hit an old scanner token limit.
+	big := strings.Repeat("0123456789abcdef", 20000) // 320 KB
+	for i := 1; i <= 5; i++ {
+		e := AuditEntry{
+			Time: time.Unix(int64(i), 0).UTC(), Session: "s", Action: "run",
+			Device: "dev-" + string(rune('0'+i)), Command: big + "-" + string(rune('0'+i)), OK: true,
+		}
+		if err := AppendAudit(path, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := ReadAuditTail(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 entries, got %d", len(entries))
+	}
+	if entries[0].Device != "dev-4" || entries[1].Device != "dev-5" {
+		t.Fatalf("wrong tail entries: %q, %q", entries[0].Device, entries[1].Device)
+	}
+	if !strings.HasSuffix(entries[1].Command, "-5") || len(entries[1].Command) < len(big) {
+		t.Fatalf("last command was not parsed intact (len=%d)", len(entries[1].Command))
+	}
+}
