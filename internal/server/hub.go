@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"log"
 	"sync"
@@ -70,11 +71,13 @@ type Hub struct {
 	// v0.2 device identity: device ID -> base64 Ed25519 public key.
 	// Relay command defaults this enforcement on. Legacy mode is only safe
 	// during a migration when the relay is bound to loopback.
-	deviceKeys   map[string]string
-	requireKeys  bool
-	pairCodes    map[string]*pairCode
-	pairAttempts map[string]*pairAttempt
-	enrollments  map[string]*pendingEnrollment
+	deviceKeys       map[string]string
+	deviceKeyBoundAt map[string]time.Time
+	store            *KeyStore
+	requireKeys      bool
+	pairCodes        map[string]*pairCode
+	pairAttempts     map[string]*pairAttempt
+	enrollments      map[string]*pendingEnrollment
 
 	// pendingResults routes results back to the requesting controller
 	pendingMu sync.RWMutex
@@ -86,28 +89,29 @@ const pendingTTL = 5 * time.Minute
 // NewHub creates a new Hub.
 func NewHub(agentToken, controllerToken string) *Hub {
 	h := &Hub{
-		devices:         make(map[string]*Device),
-		controllers:     make(map[*wsconn.Conn]*Controller),
-		agentToken:      agentToken,
-		controllerToken: controllerToken,
-		deviceKeys:      make(map[string]string),
-		pairCodes:       make(map[string]*pairCode),
-		pairAttempts:    make(map[string]*pairAttempt),
-		enrollments:     make(map[string]*pendingEnrollment),
-		pending:         make(map[string]*pendingEntry),
+		devices:          make(map[string]*Device),
+		controllers:      make(map[*wsconn.Conn]*Controller),
+		agentToken:       agentToken,
+		controllerToken:  controllerToken,
+		deviceKeys:       make(map[string]string),
+		deviceKeyBoundAt: make(map[string]time.Time),
+		pairCodes:        make(map[string]*pairCode),
+		pairAttempts:     make(map[string]*pairAttempt),
+		enrollments:      make(map[string]*pendingEnrollment),
+		pending:          make(map[string]*pendingEntry),
 	}
 	go h.cleanupPending()
 	return h
 }
 
-// AuthenticateAgent checks the agent token.
+// AuthenticateAgent checks the agent token in constant time.
 func (h *Hub) AuthenticateAgent(token string) bool {
-	return h.agentToken == token
+	return subtle.ConstantTimeCompare([]byte(h.agentToken), []byte(token)) == 1
 }
 
-// AuthenticateController checks the controller token.
+// AuthenticateController checks the controller token in constant time.
 func (h *Hub) AuthenticateController(token string) bool {
-	return h.controllerToken == token
+	return subtle.ConstantTimeCompare([]byte(h.controllerToken), []byte(token)) == 1
 }
 
 // SetRequireDeviceKeys toggles v0.2 identity enforcement.
@@ -132,8 +136,46 @@ func (h *Hub) DeviceKey(id string) (string, bool) {
 	return key, ok
 }
 
+// AttachStore loads durable device keys into the hub and makes every later
+// bind/revoke persist to store. Call it once at startup before serving.
+func (h *Hub) AttachStore(store *KeyStore) error {
+	if store == nil {
+		return fmt.Errorf("nil key store")
+	}
+	loaded, err := store.load()
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, rec := range loaded {
+		if existing, ok := h.deviceKeys[id]; ok && existing != rec.PublicKey {
+			return fmt.Errorf("state file conflicts with already-bound device %s", id)
+		}
+		h.deviceKeys[id] = rec.PublicKey
+		h.deviceKeyBoundAt[id] = rec.BoundAt
+	}
+	h.store = store
+	return nil
+}
+
+func (h *Hub) snapshotKeysLocked(addID, addKey string, removeID string) map[string]StoredKey {
+	keys := make(map[string]StoredKey, len(h.deviceKeys)+1)
+	for id, key := range h.deviceKeys {
+		if id == removeID {
+			continue
+		}
+		keys[id] = StoredKey{PublicKey: key, BoundAt: h.deviceKeyBoundAt[id]}
+	}
+	if addID != "" {
+		keys[addID] = StoredKey{PublicKey: addKey, BoundAt: time.Now().UTC()}
+	}
+	return keys
+}
+
 // BindDeviceKey binds a device ID to a public key.  It refuses to replace
-// an existing key with a different one; revocation is explicit.
+// an existing key with a different one; revocation is explicit. When a
+// KeyStore is attached the binding is persisted before it becomes visible.
 func (h *Hub) BindDeviceKey(id, publicKey string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -143,7 +185,15 @@ func (h *Hub) BindDeviceKey(id, publicKey string) error {
 		}
 		return nil
 	}
+	now := time.Now().UTC()
+	if h.store != nil {
+		keys := h.snapshotKeysLocked(id, publicKey, "")
+		if err := h.store.save(keys); err != nil {
+			return fmt.Errorf("persist device key: %w", err)
+		}
+	}
 	h.deviceKeys[id] = publicKey
+	h.deviceKeyBoundAt[id] = now
 	return nil
 }
 
@@ -288,12 +338,23 @@ func (h *Hub) ConsumePairCode(code string) bool {
 	return true
 }
 
-// RevokeDevice removes the device key and drops the live connection.
-func (h *Hub) RevokeDevice(id string) bool {
+// RevokeDeviceWithError removes the device key, persists the revocation, and
+// drops the live connection. It returns an error if the durable state could not
+// be updated, leaving the in-memory binding intact (fail closed rather than
+// resurrecting a revoked key after the next restart).
+func (h *Hub) RevokeDeviceWithError(id string) (bool, error) {
 	h.mu.Lock()
 	_, hadKey := h.deviceKeys[id]
-	delete(h.deviceKeys, id)
 	d, hadDevice := h.devices[id]
+	if hadKey && h.store != nil {
+		keys := h.snapshotKeysLocked("", "", id)
+		if err := h.store.save(keys); err != nil {
+			h.mu.Unlock()
+			return false, fmt.Errorf("persist revocation: %w", err)
+		}
+	}
+	delete(h.deviceKeys, id)
+	delete(h.deviceKeyBoundAt, id)
 	if hadDevice {
 		delete(h.devices, id)
 	}
@@ -302,7 +363,16 @@ func (h *Hub) RevokeDevice(id string) bool {
 		_ = d.Conn.Close()
 	}
 	log.Printf("Device revoked: %s (key=%v online=%v)", id, hadKey, hadDevice)
-	return hadKey || hadDevice
+	return hadKey || hadDevice, nil
+}
+
+// RevokeDevice is the legacy bool-only wrapper.
+func (h *Hub) RevokeDevice(id string) bool {
+	ok, err := h.RevokeDeviceWithError(id)
+	if err != nil {
+		log.Printf("RevokeDevice(%s) persistence error: %v", id, err)
+	}
+	return ok
 }
 
 // RegisterDevice registers a new device (legacy, no key fingerprint).

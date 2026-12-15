@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -63,5 +64,37 @@ func TestAppendAuditPermissions(t *testing.T) {
 		if info.Mode().Perm()&0o077 != 0 {
 			t.Fatalf("audit file is too open: %v", info.Mode().Perm())
 		}
+	}
+}
+
+func TestAppendAuditRedactsSecretsAndLegacyRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	secretCmd := `curl -H "Authorization: Bearer supertoken123" --password hunter2 --token abcdef api_key=xyz`
+	if err := AppendAudit(path, AuditEntry{Action: "run", Command: secretCmd, Error: "password=hunter2"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"supertoken123", "hunter2", "abcdef", "xyz"} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("audit file leaked %q: %s", leak, raw)
+		}
+	}
+	// A legacy line written before redaction must also be redacted on read.
+	legacy := `{"ts":"2026-01-01T00:00:00Z","session":"s","action":"run","device":"d","command":"echo token=legacysecret","ok":true}` + "\n"
+	if err := os.WriteFile(path, append(raw, []byte(legacy)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadAuditTail(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 entries, got %d", len(entries))
+	}
+	if strings.Contains(entries[1].Command, "legacysecret") {
+		t.Fatalf("legacy audit line was not redacted on read: %q", entries[1].Command)
 	}
 }

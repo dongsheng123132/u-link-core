@@ -89,7 +89,7 @@ Two helper cards sit next to it:
   It contains the public agent token only — never the controller token. Place
   the `ulink-agent` binary on the target machine first, run the command, then
   approve the 6-digit code from the operator side
-  (`ulink pair approve <code>` or the dashboard).
+  (`ulink pair approve <code>`; the dashboard approval UI is not implemented yet).
 
 A healthy install shows every self-check line green. The most common failures
 and what they mean:

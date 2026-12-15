@@ -115,6 +115,15 @@ type Message struct {
 	EOF       bool   `json:"eof,omitempty"`
 	Shell     string `json:"shell,omitempty"`
 
+	// v0.6 optional exec controls/results. Old peers simply ignore unknown
+	// JSON fields, so these additions are wire-compatible in both directions.
+	// TimeoutSec=0 and MaxOutputBytes=0 mean "use the peer's default".
+	TimeoutSec     int  `json:"timeout_sec,omitempty"`
+	MaxOutputBytes int  `json:"max_output_bytes,omitempty"`
+	Truncated      bool `json:"truncated,omitempty"`
+	TotalBytes     int  `json:"total_bytes,omitempty"`
+	TimedOut       bool `json:"timed_out,omitempty"`
+
 	// v0.2 identity/pairing fields.
 	PublicKey         string `json:"public_key,omitempty"`
 	PairingCode       string `json:"pairing_code,omitempty"`

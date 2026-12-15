@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/dongsheng123132/remote-agent/internal/redact"
 )
 
 // AuditEntry is one line in the local audit log.  Every remote action is
@@ -23,10 +25,15 @@ type AuditEntry struct {
 }
 
 // AppendAudit appends one entry to path as JSONL, creating 0700/0600 files.
+// Command and Error are passed through the shared secret redactor first so
+// command lines (and CLI errors) never leak credentials into the local log
+// that AI tools can read back via `ulink_audit`.
 func AppendAudit(path string, e AuditEntry) error {
 	if path == "" {
 		return nil
 	}
+	e.Command = redact.String(e.Command)
+	e.Error = redact.String(e.Error)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -62,6 +69,10 @@ func ReadAuditTail(path string, n int) ([]AuditEntry, error) {
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
 			continue
 		}
+		// Redact again on read so legacy lines written before v0.6 do not
+		// leak secrets into an AI context through `ulink_audit`.
+		e.Command = redact.String(e.Command)
+		e.Error = redact.String(e.Error)
 		if len(ring) == n {
 			copy(ring, ring[1:])
 			ring[len(ring)-1] = e

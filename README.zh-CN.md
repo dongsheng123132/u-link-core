@@ -110,10 +110,12 @@ ulink devices
 ### 4. 开始干活
 
 ```bash
-ulink --json run my-pc -- hostname          # 跑命令
+ulink --json run my-pc -- hostname          # 跑命令（默认 120s 超时、64 KiB 输出上限）
 ulink screenshot my-pc --out shot.png       # 看屏幕
+ulink push my-pc ./local.bin /tmp/local.bin # 上传文件（≤32 MiB，受 file_roots 限制）
+ulink pull my-pc /tmp/out.log ./out.log     # 下载文件（≤1 GiB）
 ulink audit --limit 20                      # 发生过什么
-ulink mcp                                   # 接到 Claude Code / DSH / Codex
+ulink mcp                                   # 向 Claude Code / DSH / Codex 暴露 8 个工具
 ```
 
 ## 命令一览
@@ -121,13 +123,15 @@ ulink mcp                                   # 接到 Claude Code / DSH / Codex
 | 命令 | 作用 |
 |---|---|
 | `ulink devices` | 列出在线设备（带公钥指纹） |
-| `ulink run <dev> -- <cmd>` | 执行命令；`--json` 给 agent 用；退出码=远端退出码 |
+| `ulink run <dev> -- <cmd>` | 执行命令；`--json` 给 agent 用；退出码=远端退出码；`--timeout-sec` 默认 120；`--max-output-bytes` 默认 64 KiB（保留头尾并带 `truncated`/`total_bytes`） |
 | `ulink screenshot <dev>` | 远端截一屏并拉回本地 |
 | `ulink type <dev> --text "..."` | 往远端焦点窗口粘贴（实验性） |
-| `ulink audit` | 本地 JSONL 审计流水 |
+| `ulink push <dev> <local> <remote>` | 上传文件（≤32 MiB，受 agent `file_roots` 限制） |
+| `ulink pull <dev> <remote> <local>` | 下载文件（≤1 GiB，受 agent `file_roots` 限制） |
+| `ulink audit` | 本地 JSONL 审计流水（command/error 已脱敏） |
 | `ulink pair init/issue/approve/revoke` | 设备身份、一次性码、吊销 |
 | `ulink kvm shot/key/type` | 驱动外置 IP-KVM（PiKVM / NanoKVM），见 [docs/KVM-ADAPTER.md](docs/KVM-ADAPTER.md) |
-| `ulink mcp` | MCP stdio server：`ulink_devices` / `ulink_run` / `ulink_audit` |
+| `ulink mcp` | MCP stdio server：devices / run / audit / screenshot / type / push / pull / doctor（复用单条 WSS 连接） |
 
 ## 默认安全措施
 
@@ -142,7 +146,7 @@ ulink mcp                                   # 接到 Claude Code / DSH / Codex
 
 ## 状态
 
-**当前公开发布标签：`v0.5.1`（2026-11-06）**。仓内 CLI 能力文档仍标记为 v0.3；这是文档中的能力版本，不是 GitHub Release 标签。项目仍处于 alpha 加固阶段，不构成企业生产就绪承诺。已知缺口：controller token 仍是全局单 token、没有端到端加密、还没有 Windows 管理员 Helper。
+**当前公开发布标签：`v0.5.2`（2026-11-15）**。当前分支在准备 `v0.6.0`（AI 执行面 + relay 设备密钥持久化），尚未发布。项目仍处于 alpha 加固阶段，不构成企业生产就绪承诺。已知缺口：controller token 仍是全局单 token、没有端到端加密、还没有 Windows 管理员 Helper。
 
 ## 本地验证
 

@@ -71,6 +71,9 @@ func LoadFrom(dir string) (*Config, error) {
 			if cfg.ControllerToken == "" {
 				cfg.ControllerToken = legacy.ControllerToken
 			}
+			if cfg.TLSPin == "" {
+				cfg.TLSPin = legacy.TLSPin
+			}
 		}
 	}
 
@@ -110,6 +113,7 @@ func (c *Config) EnsureConnectedConfig() error {
 type legacyConfig struct {
 	Relay           string `json:"relay"`
 	ControllerToken string `json:"controller_token"`
+	TLSPin          string `json:"tls_pin,omitempty"`
 }
 
 func readLegacyConfig() (legacyConfig, bool) {

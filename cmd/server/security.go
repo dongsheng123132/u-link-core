@@ -15,11 +15,49 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func validateRelaySecurity(listenHost string, requireDeviceKeys bool, tlsCert, tlsKey string) error {
+func isPlaceholderToken(token string) bool {
+	t := strings.ToLower(strings.TrimSpace(token))
+	if t == "" {
+		return false
+	}
+	switch t {
+	case "replace_with_agent_token", "replace_with_controller_token",
+		"replace-with-a-long-random-agent-token", "replace-with-a-long-random-controller-token",
+		"changeme", "change-me", "change_me", "your-token-here":
+		return true
+	}
+	return strings.Contains(t, "replace_with_") || strings.Contains(t, "replace-with-a-long-random")
+}
+
+func validateToken(name, token string, requireLong bool) error {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return fmt.Errorf("%s is required; set it in the environment or flag", name)
+	}
+	if isPlaceholderToken(t) {
+		return fmt.Errorf("%s is still a placeholder value; generate a long random token", name)
+	}
+	if requireLong && len(t) < 16 {
+		return fmt.Errorf("%s must be at least 16 characters on a non-loopback listener", name)
+	}
+	return nil
+}
+
+// validateRelaySecurity is the startup gate for the relay. Tokens are checked
+// for every listener (empty/placeholders never start); non-loopback listeners
+// additionally require strong tokens, device-key enforcement, and TLS.
+func validateRelaySecurity(listenHost, agentToken, controllerToken string, requireDeviceKeys bool, tlsCert, tlsKey string) error {
 	if (tlsCert == "") != (tlsKey == "") {
 		return fmt.Errorf("TLS certificate and key must be configured together")
 	}
-	if isLoopbackHost(listenHost) {
+	loopback := isLoopbackHost(listenHost)
+	if err := validateToken("AGENT_TOKEN", agentToken, !loopback); err != nil {
+		return err
+	}
+	if err := validateToken("CONTROLLER_TOKEN", controllerToken, !loopback); err != nil {
+		return err
+	}
+	if loopback {
 		return nil
 	}
 	if !requireDeviceKeys {

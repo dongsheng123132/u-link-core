@@ -53,7 +53,7 @@ func main() {
 	root.PersistentFlags().BoolVar(&flagJSON, "json", false, "machine-readable JSON envelope")
 	root.PersistentFlags().StringVar(&flagSession, "session", "", "audit session id (default: random per process)")
 
-	root.AddCommand(devicesCmd(), runCmd(), auditCmd(), doctorCmd(), pairCmd(), mcpCmd(), versionCmd(), screenCmd(), typeCmd(), kvmCmd())
+	root.AddCommand(devicesCmd(), runCmd(), auditCmd(), doctorCmd(), pairCmd(), mcpCmd(), versionCmd(), screenCmd(), typeCmd(), pushCmd(), pullCmd(), kvmCmd())
 
 	if err := root.Execute(); err != nil {
 		var ee *exitError
@@ -157,6 +157,7 @@ func devicesCmd() *cobra.Command {
 
 func runCmd() *cobra.Command {
 	var shell, commandFlag string
+	var timeoutSec, maxOutput int
 	cmd := &cobra.Command{
 		Use:   "run <device> -- <command...>",
 		Short: "Run one command on a device (use -- before flags/commands)",
@@ -176,7 +177,9 @@ func runCmd() *cobra.Command {
 			if err != nil {
 				return emitError(ulink.NewErr("usage", err.Error(), ""), err)
 			}
-			res, err := ulink.Run(cfg, sessionID(), device, command, shell)
+			res, err := ulink.RunWithOptions(cfg, sessionID(), device, command, ulink.RunOptions{
+				Shell: shell, TimeoutSec: timeoutSec, MaxOutputBytes: maxOutput,
+			})
 			if err != nil {
 				return emitError(ulink.NewErr("", "", ""), err)
 			}
@@ -211,6 +214,8 @@ func runCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&shell, "shell", "", "Windows shell: cmd or powershell")
 	cmd.Flags().StringVar(&commandFlag, "command", "", "command string (alternative to `-- <command...>`)")
+	cmd.Flags().IntVar(&timeoutSec, "timeout-sec", ulink.DefaultRunTimeoutSec, "remote timeout in seconds (max 86400)")
+	cmd.Flags().IntVar(&maxOutput, "max-output-bytes", ulink.DefaultMaxOutputBytes, "output budget in bytes; keeps head+tail with a truncation marker")
 	return cmd
 }
 
@@ -281,7 +286,14 @@ func doctorCmd() *cobra.Command {
 				report["relay_error"] = err.Error()
 			}
 			if flagJSON {
-				_ = emit(ulink.NewOK(report))
+				if pingErr != nil {
+					e := ulink.ClassifyError(pingErr)
+					env := ulink.NewErr(e.Code, e.Message, e.Hint)
+					env.Data = report
+					_ = emit(env)
+				} else {
+					_ = emit(ulink.NewOK(report))
+				}
 			} else {
 				fmt.Printf("config: %s\n", cfg.ConfigDir)
 				fmt.Printf("relay : %s (token %s)\n", cfg.Relay, setWord(cfg.ControllerToken != ""))
@@ -466,7 +478,7 @@ func pairCmd() *cobra.Command {
 func mcpCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "mcp",
-		Short: "Run an MCP stdio server exposing devices/run/audit",
+		Short: "Run an MCP stdio server exposing devices/run/audit/screenshot/type/push/pull/doctor",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig()
 			if err != nil {
@@ -531,6 +543,52 @@ func typeCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&text, "text", "", "text to paste into the focused window")
 	return cmd
+}
+
+func pushCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "push <device> <local-path> <remote-path>",
+		Short: "Upload a local file to a device (max 32 MiB, agent file-roots enforced)",
+		Args:  cobra.ExactArgs(3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return emitError(ulink.NewErr("usage", err.Error(), ""), err)
+			}
+			res, err := ulink.PushFile(cfg, sessionID(), args[0], args[1], args[2])
+			if err != nil {
+				return emitError(ulink.NewErr("", "", ""), err)
+			}
+			if flagJSON {
+				return emit(ulink.NewOK(res))
+			}
+			fmt.Printf("pushed %s -> %s (%d bytes)\n", res.LocalPath, res.RemotePath, res.Bytes)
+			return nil
+		},
+	}
+}
+
+func pullCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pull <device> <remote-path> <local-path>",
+		Short: "Download a remote file to a local path (max 1 GiB, agent file-roots enforced)",
+		Args:  cobra.ExactArgs(3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig()
+			if err != nil {
+				return emitError(ulink.NewErr("usage", err.Error(), ""), err)
+			}
+			res, err := ulink.PullFile(cfg, sessionID(), args[0], args[1], args[2])
+			if err != nil {
+				return emitError(ulink.NewErr("", "", ""), err)
+			}
+			if flagJSON {
+				return emit(ulink.NewOK(res))
+			}
+			fmt.Printf("pulled %s -> %s (%d bytes)\n", res.RemotePath, res.LocalPath, res.Bytes)
+			return nil
+		},
+	}
 }
 
 func kvmCmd() *cobra.Command {

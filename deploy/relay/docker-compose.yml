@@ -11,8 +11,10 @@ services:
     environment:
       - TLS_CERT=/certs/cert.pem
       - TLS_KEY=/certs/key.pem
+      - STATE_FILE=/data/state.json
     volumes:
       - ./tls:/certs:ro
+      - relay_data:/data
     command:
       - "-listen"
       - "0.0.0.0"
@@ -22,3 +24,6 @@ services:
       - "/certs/cert.pem"
       - "-tls-key"
       - "/certs/key.pem"
+
+volumes:
+  relay_data:

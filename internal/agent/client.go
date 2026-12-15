@@ -779,25 +779,41 @@ func (c *Client) handleExec(conn *wsconn.Conn, msg protocol.Message) {
 	}
 
 	log.Printf("Executing: %s (req: %s)", redact.String(msg.Command), msg.RequestID)
-	result := ExecuteWithShell(msg.Command, msg.Shell)
+	result := ExecuteWithOptions(msg.Command, msg.Shell, execTimeoutFor(msg), msg.MaxOutputBytes)
 
 	resp := protocol.Message{
-		Type:      protocol.TypeResult,
-		RequestID: msg.RequestID,
-		DeviceID:  c.deviceID,
-		Stdout:    result.Stdout,
-		Stderr:    result.Stderr,
-		ExitCode:  result.ExitCode,
+		Type:       protocol.TypeResult,
+		RequestID:  msg.RequestID,
+		DeviceID:   c.deviceID,
+		Stdout:     result.Stdout,
+		Stderr:     result.Stderr,
+		ExitCode:   result.ExitCode,
+		Truncated:  result.Truncated,
+		TotalBytes: result.TotalBytes,
+		TimedOut:   result.TimedOut,
 	}
 	if err := c.sendOn(conn, resp); err != nil {
 		log.Printf("Failed to send result: %v", err)
 	}
 }
 
+// execTimeoutFor resolves the per-request timeout. Zero/negative keeps the
+// legacy five-minute default; absurdly large values are capped at one day.
+func execTimeoutFor(msg protocol.Message) time.Duration {
+	if msg.TimeoutSec <= 0 {
+		return defaultTimeout
+	}
+	sec := msg.TimeoutSec
+	if sec > 86400 {
+		sec = 86400
+	}
+	return time.Duration(sec) * time.Second
+}
+
 func (c *Client) runStreamingExec(conn *wsconn.Conn, msg protocol.Message) {
 	log.Printf("Streaming exec: %s (req: %s, shell=%s)", msg.Command, msg.RequestID, msg.Shell)
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), execTimeoutFor(msg))
 	defer cancel()
 
 	c.activeMu.Lock()
@@ -854,9 +870,14 @@ func (c *Client) runStreamingExec(conn *wsconn.Conn, msg protocol.Message) {
 	// Cancellation surfaces as a non-zero exec.ExitError; map
 	// context-driven kills onto the documented synthetic code so the
 	// controller can distinguish "user cancelled" from "process crashed".
-	if ctx.Err() == context.Canceled || ctx.Err() == context.DeadlineExceeded {
+	if ctx.Err() == context.Canceled {
 		final.ExitCode = protocol.ExitCodeCancelled
 		final.Stderr = "exec cancelled"
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		final.ExitCode = protocol.ExitCodeCancelled
+		final.Stderr = "exec timed out"
+		final.TimedOut = true
 	}
 	if err := c.sendOn(conn, final); err != nil {
 		log.Printf("Failed to send exec final result: %v", err)

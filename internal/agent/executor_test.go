@@ -216,3 +216,47 @@ func TestRunStream(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteWithOptionsTruncatesHeadTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix script used for deterministic large output")
+	}
+	script := `printf HEAD; i=0; while [ $i -lt 30000 ]; do printf 0123456789; i=$((i+1)); done; printf TAIL`
+	r := ExecuteWithOptions(script, "", 10*time.Second, 4096)
+	if r.ExitCode != 0 {
+		t.Fatalf("exit=%d stderr=%q", r.ExitCode, r.Stderr)
+	}
+	if !r.Truncated {
+		t.Fatal("expected Truncated=true")
+	}
+	if r.TotalBytes < 300000 {
+		t.Fatalf("TotalBytes=%d, want >=300000", r.TotalBytes)
+	}
+	if !strings.HasPrefix(r.Stdout, "HEAD") || !strings.HasSuffix(r.Stdout, "TAIL") {
+		t.Fatalf("head/tail not preserved: %q ... %q", r.Stdout[:10], r.Stdout[len(r.Stdout)-10:])
+	}
+	if len(r.Stdout) > 4096+80 {
+		t.Fatalf("bounded stdout too large: %d", len(r.Stdout))
+	}
+	if !strings.Contains(r.Stdout, "truncated") {
+		t.Fatalf("missing truncation marker: %q", r.Stdout[:200])
+	}
+}
+
+func TestExecuteWithOptionsTimeout(t *testing.T) {
+	script, shell := "sleep 5", ""
+	if runtime.GOOS == "windows" {
+		script, shell = "Start-Sleep -Seconds 5", "powershell"
+	}
+	start := time.Now()
+	r := ExecuteWithOptions(script, shell, 300*time.Millisecond, 4096)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+	if !r.TimedOut {
+		t.Fatalf("expected TimedOut=true, stderr=%q", r.Stderr)
+	}
+	if !strings.Contains(r.Stderr, "timed out") {
+		t.Fatalf("stderr missing timeout notice: %q", r.Stderr)
+	}
+}

@@ -47,8 +47,17 @@ func TestMCPServeInitializeAndToolsList(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResp.Result.Tools) != 3 {
-		t.Fatalf("want 3 tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 8 {
+		t.Fatalf("want 8 tools, got %d", len(listResp.Result.Tools))
+	}
+	names := map[string]bool{}
+	for _, tool := range listResp.Result.Tools {
+		names[tool.Name] = true
+	}
+	for _, want := range []string{"ulink_devices", "ulink_run", "ulink_audit", "ulink_screenshot", "ulink_type", "ulink_push", "ulink_pull", "ulink_doctor"} {
+		if !names[want] {
+			t.Errorf("tools/list missing %s", want)
+		}
 	}
 
 	var errResp struct {

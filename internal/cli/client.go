@@ -168,6 +168,11 @@ func (c *Client) Exec(deviceID, command string) (*protocol.Message, error) {
 // internal/agent/executor_windows.go for the supported values.
 type ExecOptions struct {
 	Shell string
+	// TimeoutSec and MaxOutputBytes are optional v0.6 fields. Zero keeps
+	// legacy behavior: agent default timeout (5 min) and no explicit cap.
+	// New AI-facing callers send 120s / 64 KiB.
+	TimeoutSec     int
+	MaxOutputBytes int
 }
 
 // ExecOpts is the configurable form of Exec.  Buffered (non-streaming)
@@ -176,17 +181,29 @@ func (c *Client) ExecOpts(deviceID, command string, opts ExecOptions) (*protocol
 	reqID := uuid.New().String()[:12]
 
 	msg := protocol.Message{
-		Type:      protocol.TypeExec,
-		DeviceID:  deviceID,
-		Command:   command,
-		RequestID: reqID,
-		Shell:     opts.Shell,
+		Type:           protocol.TypeExec,
+		DeviceID:       deviceID,
+		Command:        command,
+		RequestID:      reqID,
+		Shell:          opts.Shell,
+		TimeoutSec:     opts.TimeoutSec,
+		MaxOutputBytes: opts.MaxOutputBytes,
 	}
 	if err := c.conn.WriteJSON(msg); err != nil {
 		return nil, err
 	}
 
-	return c.waitForResponse(reqID, protocol.TypeResult)
+	resp, err := c.waitForResponse(reqID, protocol.TypeResult)
+	if err != nil {
+		return nil, err
+	}
+	// Transport-level failures (device offline, control paused, etc.) come
+	// back as a TypeResult with Error set. Surface them as errors so callers
+	// can classify device_not_found/offline instead of remote_failed.
+	if resp.Error != "" {
+		return nil, fmt.Errorf("%s", resp.Error)
+	}
+	return resp, nil
 }
 
 // StreamEvent is one frame of streaming exec output.  Final=true means
@@ -198,6 +215,7 @@ type StreamEvent struct {
 	Stderr   string
 	ExitCode int
 	Final    bool
+	TimedOut bool
 	Err      error
 }
 
@@ -214,12 +232,13 @@ func (c *Client) ExecStream(deviceID, command string, opts ExecOptions) (
 	reqID = uuid.New().String()[:12]
 
 	msg := protocol.Message{
-		Type:      protocol.TypeExec,
-		DeviceID:  deviceID,
-		Command:   command,
-		RequestID: reqID,
-		Shell:     opts.Shell,
-		Streaming: true,
+		Type:       protocol.TypeExec,
+		DeviceID:   deviceID,
+		Command:    command,
+		RequestID:  reqID,
+		Shell:      opts.Shell,
+		Streaming:  true,
+		TimeoutSec: opts.TimeoutSec,
 	}
 	if err := c.conn.WriteJSON(msg); err != nil {
 		return "", nil, nil, err
@@ -267,12 +286,17 @@ func (c *Client) pumpExecStream(reqID string, out chan<- StreamEvent) {
 		case protocol.TypeExecChunk:
 			out <- StreamEvent{Stdout: resp.Stdout, Stderr: resp.Stderr}
 		case protocol.TypeResult:
-			out <- StreamEvent{
+			ev := StreamEvent{
 				Stdout:   resp.Stdout,
 				Stderr:   resp.Stderr,
 				ExitCode: resp.ExitCode,
 				Final:    true,
+				TimedOut: resp.TimedOut,
 			}
+			if resp.Error != "" {
+				ev.Err = fmt.Errorf("%s", resp.Error)
+			}
+			out <- ev
 			return
 		}
 	}

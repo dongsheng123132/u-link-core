@@ -16,22 +16,35 @@ func TestIsLoopbackHost(t *testing.T) {
 }
 
 func TestValidateRelaySecurity(t *testing.T) {
+	const (
+		shortAgent = "agent-test"
+		shortCtl   = "controller-test"
+		longAgent  = "0123456789abcdef0123456789abcdef"
+		longCtl    = "fedcba9876543210fedcba9876543210"
+	)
 	tests := []struct {
-		name, host string
-		keys       bool
-		cert, key  string
-		wantErr    bool
+		name, host, agent, ctl string
+		keys                   bool
+		cert, key              string
+		wantErr                bool
 	}{
-		{"loopback development", "127.0.0.1", true, "", "", false},
-		{"loopback legacy migration", "localhost", false, "", "", false},
-		{"public secure", "0.0.0.0", true, "cert.pem", "key.pem", false},
-		{"public without keys", "0.0.0.0", false, "cert.pem", "key.pem", true},
-		{"public without TLS", "0.0.0.0", true, "", "", true},
-		{"partial TLS config", "127.0.0.1", true, "cert.pem", "", true},
+		{"loopback development", "127.0.0.1", shortAgent, shortCtl, true, "", "", false},
+		{"loopback legacy migration", "localhost", shortAgent, shortCtl, false, "", "", false},
+		{"public secure", "0.0.0.0", longAgent, longCtl, true, "cert.pem", "key.pem", false},
+		{"public without keys", "0.0.0.0", longAgent, longCtl, false, "cert.pem", "key.pem", true},
+		{"public without TLS", "0.0.0.0", longAgent, longCtl, true, "", "", true},
+		{"partial TLS config", "127.0.0.1", shortAgent, shortCtl, true, "cert.pem", "", true},
+		{"empty agent token loopback", "127.0.0.1", "", shortCtl, true, "", "", true},
+		{"empty controller token loopback", "127.0.0.1", shortAgent, "", true, "", "", true},
+		{"placeholder agent token loopback", "127.0.0.1", "REPLACE_WITH_AGENT_TOKEN", shortCtl, true, "", "", true},
+		{"placeholder controller token loopback", "127.0.0.1", shortAgent, "replace-with-a-long-random-controller-token", true, "", "", true},
+		{"short agent token non-loopback", "0.0.0.0", shortAgent, longCtl, true, "cert.pem", "key.pem", true},
+		{"short controller token non-loopback", "0.0.0.0", longAgent, shortCtl, true, "cert.pem", "key.pem", true},
+		{"placeholder agent token non-loopback", "0.0.0.0", "replace-with-a-long-random-agent-token", longCtl, true, "cert.pem", "key.pem", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateRelaySecurity(tt.host, tt.keys, tt.cert, tt.key)
+			err := validateRelaySecurity(tt.host, tt.agent, tt.ctl, tt.keys, tt.cert, tt.key)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateRelaySecurity() error = %v, wantErr %v", err, tt.wantErr)
 			}

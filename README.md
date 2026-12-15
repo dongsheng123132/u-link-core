@@ -133,10 +133,12 @@ ulink devices
 ### 4. Operate
 
 ```bash
-ulink --json run my-pc -- hostname          # run a command
+ulink --json run my-pc -- hostname          # run a command (120s timeout, 64 KiB output cap)
 ulink screenshot my-pc --out shot.png       # look at the screen
+ulink push my-pc ./local.bin /tmp/local.bin # upload a file (<=32 MiB, file-roots enforced)
+ulink pull my-pc /tmp/out.log ./out.log     # download a file (<=1 GiB)
 ulink audit --limit 20                      # what happened
-ulink mcp                                   # expose to Claude Code / DSH / Codex
+ulink mcp                                   # expose 8 tools to Claude Code / DSH / Codex
 ```
 
 ## What the CLI gives you
@@ -144,13 +146,15 @@ ulink mcp                                   # expose to Claude Code / DSH / Code
 | Command | What it does |
 |---|---|
 | `ulink devices` | list online devices (with public-key fingerprint) |
-| `ulink run <dev> -- <cmd>` | run a command; `--json` for agents; exit code = remote exit code |
+| `ulink run <dev> -- <cmd>` | run a command; `--json` for agents; exit code = remote exit code; `--timeout-sec` default 120; `--max-output-bytes` default 64 KiB (head+tail + `truncated`/`total_bytes`) |
 | `ulink screenshot <dev>` | capture one frame on the device and pull it back |
 | `ulink type <dev> --text "..."` | paste text into the focused window (experimental) |
-| `ulink audit` | local JSONL audit trail of every remote action |
+| `ulink push <dev> <local> <remote>` | upload a file (`<=32 MiB`, agent `file_roots` enforced) |
+| `ulink pull <dev> <remote> <local>` | download a file (`<=1 GiB`, agent `file_roots` enforced) |
+| `ulink audit` | local JSONL audit trail of every remote action (command/error redacted) |
 | `ulink pair init/issue/approve/revoke` | device identity, one-time codes, revocation |
 | `ulink kvm shot/key/type` | drive external IP-KVM nodes (PiKVM / NanoKVM) — see [docs/KVM-ADAPTER.md](docs/KVM-ADAPTER.md) |
-| `ulink mcp` | MCP stdio server: `ulink_devices`, `ulink_run`, `ulink_audit` |
+| `ulink mcp` | MCP stdio server: devices / run / audit / screenshot / type / push / pull / doctor (one reused WSS connection) |
 
 ## Security defaults
 
@@ -169,7 +173,7 @@ Read [SECURITY.md](SECURITY.md) before exposing a relay to the internet.
 
 ## Status
 
-**Latest public release tag: `v0.5.1` (2026-11-06).** The CLI capability document in this repository still says v0.3; that is its capability-document version, not the GitHub Release tag. The project remains in alpha hardening and is not a claim of enterprise production readiness. Known gaps: the controller token is still a single global token, payload E2E is not implemented, and there is no Windows admin helper yet.
+**Latest public release tag: `v0.5.2` (2026-11-15).** This branch prepares `v0.6.0` (AI execution surface + durable relay device keys); it is not released yet. The project remains in alpha hardening and is not a claim of enterprise production readiness. Known gaps: the controller token is still a single global token, payload E2E is not implemented, and there is no Windows admin helper yet.
 
 ## Verify locally
 

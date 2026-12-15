@@ -1,24 +1,26 @@
-# U-Link CLI（v0.3：设备身份 + 员工出码/IT 审批）
+# U-Link CLI（v0.6：AI 执行面 + Relay 持久化）
 
-> 状态：v0.3 可运行 · 2026-11-05
-> v0.2 补设备身份；v0.3 补「员工出码 → IT 审批」和文件根目录/TLS pin。
-> GitHub 最新发布标签与本文件的能力版本可能不同；本文件记录 v0.3 CLI 能力。安全与发布注意事项：[SECURITY.md](../SECURITY.md)；项目说明：[README.zh-CN.md](../README.zh-CN.md)。
+> 状态：v0.6 AI-first 升级 · 2026-12-16
+> v0.2 补设备身份；v0.3 补「员工出码 → IT 审批」和文件根目录/TLS pin；v0.6 补 MCP 截图/传文件/doctor、输出与超时上限、relay 设备密钥持久化与 token 安全闸门。
+> 安全与发布注意事项：[SECURITY.md](../SECURITY.md)；项目说明：[README.zh-CN.md](../README.zh-CN.md)。
 
 ## 1. 现在能做什么
 
 | 命令 | 能力 |
 |---|---|
 | `ulink devices` | 列 relay 在线设备（含设备公钥指纹） |
-| `ulink run` | 远端执行，返回 stdout/stderr/exit_code/duration |
+| `ulink run` | 远端执行，返回 stdout/stderr/exit_code/duration；默认 120s 超时、64 KiB 输出上限 |
 | `ulink audit` | 本地 JSONL 审计 |
-| `ulink doctor` | 配置、身份、relay 连通性检查 |
+| `ulink doctor` | 配置、身份、relay 连通性检查（失败时 JSON `ok:false`） |
 | `ulink pair init/show/trust/code` | 本机 Ed25519 身份 + 本地信任列表 |
 | `ulink pair issue` | IT 向 relay 申请一次性 6 位码（员工输码；兼容旧流程） |
 | `ulink pair approve <code>` | IT 审批员工端显示的 6 位码（企业主流程） |
 | `ulink pair revoke <device>` | 吊销设备公钥并断开连接 |
 | `ulink screenshot <device>` | 远端截一屏并拉回本地（AI 的“眼睛”） |
 | `ulink type <device> --text "..."` | 往远端当前焦点窗口粘贴文本（实验性） |
-| `ulink mcp` | MCP stdio server：`ulink_devices / ulink_run / ulink_audit` |
+| `ulink push <device> <local> <remote>` | 上传文件（≤32 MiB，受 agent `file_roots` 限制） |
+| `ulink pull <device> <remote> <local>` | 下载文件（≤1 GiB，受 agent `file_roots` 限制） |
+| `ulink mcp` | MCP stdio server：devices / run / audit / screenshot / type / push / pull / doctor |
 | agent `--pairing-code` | 员工端提交 IT 发的码（旧流程） |
 | agent 无码启动 | 员工端显示 6 位码，等 IT `pair approve`（新流程） |
 
@@ -155,12 +157,17 @@ REQUIRE_DEVICE_KEYS=1 CONTROLLER_TOKEN=... AGENT_TOKEN=... \
 
 ```bash
 ulink run <device> -- hostname
-ulink run <device> --powershell 'Get-Process | Select-Object -First 3'
+ulink run <device> --shell powershell -- 'Get-Process | Select-Object -First 3'
 ulink --json run <device> -- npm test
+ulink --json run <device> --timeout-sec 600 --max-output-bytes 131072 -- npm run build
 ```
 
 - `--` 后按空格拼接为远端命令；复杂引号用 `--command '...'`。
-- `--powershell` 让 Windows agent 走 PowerShell runner。
+- `--shell powershell` 让 Windows agent 走 PowerShell runner（不是 `--powershell`）。
+- 默认超时 120 秒（`--timeout-sec`，最大 86400）；默认输出上限 64 KiB
+  （`--max-output-bytes`，stdout/stderr 各保留头尾约 32 KiB）。截断时输出带
+  `...[ulink: truncated N bytes]...`，`data` 带 `truncated/total_bytes`。
+- 超时：JSON `ok=false`、`error.code=timeout`，进程退出 5；设备离线：`device_not_found`，退出 3。
 - 远端退出码非 0：JSON `ok=false`、`error.code=remote_failed`，进程退出 6。
 
 ### screenshot / type（视觉与输入）
@@ -171,7 +178,8 @@ ulink type pc-4e73 --text "hello from AI"
 ```
 
 - `screenshot`：agent 跑平台原生截屏（Windows 用 PowerShell，macOS 用 `screencapture`，Linux 用
-  `import/gnome-screenshot/scrot`），把 PNG 存临时目录，再用文件通道拉回；远端临时文件自动清理。
+  `import/gnome-screenshot/scrot`），在同一条 controller 连接内完成查 OS → 截屏 → 拉回 → 清理；
+  远端临时文件自动清理。一次只截一帧。
   - macOS 首次会弹「屏幕录制」授权；没授权会失败或长时间等待。
   - 帧只是**只读快照**，不是实时流。
 - `type`：把文本放进远端剪贴板再粘贴（base64 传输，无引号风险）。
@@ -192,6 +200,19 @@ ulink doctor
 ulink --json doctor
 ```
 
+`doctor --json` 在 relay 不可达/未配置时返回 `ok:false`（并带 `error`），不会再出现
+“JSON 说 ok 但进程退出 3”的矛盾。
+
+### push / pull
+
+```bash
+ulink push pc-4e73 ./local.bin "C:\\temp\\local.bin"
+ulink pull pc-4e73 "C:\\temp\\out.log" ./out.log
+```
+
+- 两个命令都受 agent 的 `--file-roots` 白名单限制；push 上限 32 MiB，pull 上限 1 GiB。
+- 都会写本地审计（`action=push/pull`，只记路径，不记文件内容）。
+
 ### mcp
 
 ```bash
@@ -211,7 +232,17 @@ Claude Code / DSH / Codex 配置：
 }
 ```
 
-工具：`ulink_devices` / `ulink_run` / `ulink_audit`。
+工具（8 个）：
+
+- `ulink_devices` / `ulink_run` / `ulink_audit`（原 3 个，schema 兼容）
+- `ulink_screenshot`：抓一帧返回 JPEG `image` 块（≤1.5 MiB，默认宽 1600）+ 元数据
+- `ulink_type`：粘贴文本（实验性，勿输入密码）
+- `ulink_push` / `ulink_pull`：本地↔远端文件
+- `ulink_doctor`：只读自检
+
+一次 `ulink mcp` 会话内复用一条 controller WSS 连接；只读工具在连接失效时重连重试一次，
+`run` / `type` / `push` 不会自动重放。截图是不可信外部输入；`ulink_pull` 只返回路径/字节数，
+不把文件内容塞进模型上下文。
 
 ## 5. JSON 契约与退出码
 
@@ -227,7 +258,8 @@ Claude Code / DSH / Codex 配置：
 | 5 | 超时 |
 | 6 | 远端命令非 0 退出 |
 
-`run --json` 的 `data`：`session/device/command/stdout/stderr/exit_code/duration_ms`。
+`run --json` 的 `data`：`session/device/command/stdout/stderr/exit_code/duration_ms`，
+可选 `truncated/total_bytes`。`push/pull --json` 的 `data`：`session/device/action/local_path/remote_path/bytes/duration_ms`。
 
 ## 6. 协议与代码位置
 

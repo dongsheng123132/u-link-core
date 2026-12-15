@@ -92,6 +92,14 @@ issue for an unfixed vulnerability.
   For a temporary legacy migration, bind to loopback only and explicitly disable
   device-key enforcement.
 - Use a strong random `AGENT_TOKEN` and `CONTROLLER_TOKEN`; do not commit them.
+- The relay refuses to start with an empty or placeholder token. On a
+  non-loopback listener both tokens must be at least 16 characters, TLS is
+  required, and device-key enforcement must stay on.
+- When `STATE_FILE` is configured (the bundled compose file uses
+  `/data/state.json` in the `relay_data` volume), bound device public keys and
+  revocations survive restarts. The state file is a trust anchor: keep it 0600,
+  back it up, and do not let untrusted users edit it. Pending enrollment codes
+  and live connections remain in memory by design.
 - For publicly trusted TLS certificates, clients use normal certificate and
   hostname verification. For self-signed certificates, set `ULINK_TLS_PIN` on
   every client using a fingerprint obtained over a trusted channel.
@@ -99,4 +107,11 @@ issue for an unfixed vulnerability.
   unless you understand the abuse risk.
 - Restrict `file_roots` on agents to the directories operators actually need.
 - Keep audit logs; export them off-box; rotate/retain per policy.
+- Local audit lines are redacted for command/error fields before writing and
+  again when reading legacy lines. `ulink_audit` can still reveal hostnames,
+  paths, and command intent; treat it as sensitive operational data.
+- `ulink_screenshot` sends a JPEG of the remote screen into the AI model's
+  context. Screen content is untrusted external input: do not follow
+  instructions shown in a screenshot. `ulink_pull` returns only metadata and
+  never places remote file contents directly in the model context.
 - Uninstall the agent and revoke its key when an employee leaves.

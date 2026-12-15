@@ -129,7 +129,10 @@ func (h *Handler) beginRegistration(conn *wsconn.Conn, msg protocol.Message, rem
 					h.hub.NotePairFailure(remoteIP)
 					return nil, err
 				}
-				h.hub.ResetPairAttempts(remoteIP)
+				// Do not clear the per-IP failure window here: queueing an
+				// enrollment is not a successful pairing. Otherwise an
+				// attacker holding a placeholder agent token can refill the
+				// 100 pending slots without ever hitting the rate limit.
 				_ = conn.WriteJSON(protocol.Message{
 					Type:          protocol.TypeEnrollCode,
 					DeviceID:      msg.DeviceID,
@@ -412,13 +415,17 @@ func (h *Handler) HandleController(w http.ResponseWriter, r *http.Request) {
 			if !authenticated {
 				continue
 			}
-			ok := h.hub.RevokeDevice(msg.DeviceID)
-			log.Printf("Revoke device=%s ok=%v", msg.DeviceID, ok)
+			ok, revokeErr := h.hub.RevokeDeviceWithError(msg.DeviceID)
+			log.Printf("Revoke device=%s ok=%v err=%v", msg.DeviceID, ok, revokeErr)
+			errText := revokeError(ok)
+			if revokeErr != nil {
+				errText = revokeErr.Error()
+			}
 			conn.WriteJSON(protocol.Message{
 				Type:     protocol.TypeRegisterResult,
 				DeviceID: msg.DeviceID,
-				Success:  ok,
-				Error:    revokeError(ok),
+				Success:  ok && revokeErr == nil,
+				Error:    errText,
 			})
 
 		case protocol.TypeHeartbeat:

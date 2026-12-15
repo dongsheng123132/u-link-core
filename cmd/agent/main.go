@@ -22,13 +22,19 @@ func main() {
 	setUTF8Console()
 
 	serverAddr := flag.String("server", "ws://localhost:8900", "relay server address")
-	token := flag.String("token", "REPLACE_WITH_AGENT_TOKEN", "auth token")
+	token := flag.String("token", os.Getenv("ULINK_AGENT_TOKEN"), "auth token (env: ULINK_AGENT_TOKEN or AGENT_TOKEN)")
 	deviceID := flag.String("id", "", "device ID (auto-generated if empty)")
 	pairingCode := flag.String("pairing-code", os.Getenv("PAIRING_CODE"), "one-time pairing code for first registration (env: PAIRING_CODE)")
 	keyFile := flag.String("key-file", os.Getenv("DEVICE_KEY_FILE"), "Ed25519 device key path (default ~/.uclaw/device.key)")
 	fileRoots := flag.String("file-roots", os.Getenv("ULINK_FILE_ROOTS"), "comma-separated allowed dirs for push/pull (default: home + temp)")
 	tlsPin := flag.String("tls-pin", os.Getenv("ULINK_TLS_PIN"), "relay TLS certificate SHA-256 fingerprint (self-signed relay)")
 	flag.Parse()
+	if strings.TrimSpace(*token) == "" {
+		*token = os.Getenv("AGENT_TOKEN")
+	}
+	if strings.TrimSpace(*token) == "" || strings.EqualFold(strings.TrimSpace(*token), "REPLACE_WITH_AGENT_TOKEN") {
+		log.Fatal("agent token required: pass --token or set ULINK_AGENT_TOKEN / AGENT_TOKEN (do not use the placeholder value)")
+	}
 
 	wsURL := fmt.Sprintf("%s/ws/agent", *serverAddr)
 	log.Printf("Agent starting, server: %s", wsURL)

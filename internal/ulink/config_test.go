@@ -3,6 +3,7 @@ package ulink
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -46,5 +47,35 @@ func TestEnsureConnectedConfig(t *testing.T) {
 	}
 	if err := (&Config{Relay: "wss://x", ControllerToken: "t"}).EnsureConnectedConfig(); err != nil {
 		t.Fatalf("valid config failed: %v", err)
+	}
+}
+
+func TestLoadFromInheritsLegacyTLSPin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("APPDATA", home)
+	// Locate the same per-platform desktop config path readLegacyConfig uses.
+	var legacyPath string
+	switch runtime.GOOS {
+	case "darwin":
+		legacyPath = filepath.Join(home, "Library", "Application Support", "U-Link", "config.json")
+	case "windows":
+		legacyPath = filepath.Join(home, "U-Link", "config.json")
+	default:
+		legacyPath = filepath.Join(home, ".config", "u-link", "config.json")
+	}
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(`{"relay":"wss://desk.example:8900","controller_token":"desk-tok","tls_pin":"AA:BB:CC"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Relay != "wss://desk.example:8900" || cfg.ControllerToken != "desk-tok" || cfg.TLSPin != "AA:BB:CC" {
+		t.Fatalf("legacy config not inherited correctly: %+v", cfg)
 	}
 }

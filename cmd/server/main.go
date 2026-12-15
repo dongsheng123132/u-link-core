@@ -19,6 +19,7 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file path")
 	tlsKey := flag.String("tls-key", "", "TLS private key file path")
 	requireKeys := flag.Bool("require-device-keys", true, "require Ed25519 device keys + pairing codes")
+	stateFile := flag.String("state-file", "", "persist device keys to this JSON file (env: STATE_FILE); empty = memory-only")
 	flag.Parse()
 
 	// Prefer environment variables over flags (avoids token in process list)
@@ -34,11 +35,8 @@ func main() {
 	if env := os.Getenv("TLS_KEY"); env != "" {
 		*tlsKey = env
 	}
-	if *agentToken == "" {
-		*agentToken = "REPLACE_WITH_AGENT_TOKEN"
-	}
-	if *controllerToken == "" {
-		log.Fatal("controller token required: set CONTROLLER_TOKEN env or --controller-token flag")
+	if env := os.Getenv("STATE_FILE"); env != "" {
+		*stateFile = env
 	}
 	if env := os.Getenv("REQUIRE_DEVICE_KEYS"); env != "" {
 		v, err := strconv.ParseBool(env)
@@ -48,12 +46,24 @@ func main() {
 		*requireKeys = v
 	}
 
-	if err := validateRelaySecurity(*listenHost, *requireKeys, *tlsCert, *tlsKey); err != nil {
+	if err := validateRelaySecurity(*listenHost, *agentToken, *controllerToken, *requireKeys, *tlsCert, *tlsKey); err != nil {
 		log.Fatal(err)
 	}
 
 	hub := server.NewHub(*agentToken, *controllerToken)
 	hub.SetRequireDeviceKeys(*requireKeys)
+	if *stateFile != "" {
+		store, err := server.NewKeyStore(*stateFile)
+		if err != nil {
+			log.Fatalf("state file: %v", err)
+		}
+		if err := hub.AttachStore(store); err != nil {
+			log.Fatalf("load state file: %v", err)
+		}
+		log.Printf("Device key state: %s (durable; bindings survive restart)", *stateFile)
+	} else if !isLoopbackHost(*listenHost) {
+		log.Printf("WARNING: STATE_FILE is not set; device bindings are memory-only and will be lost on restart")
+	}
 	if *requireKeys {
 		log.Printf("Device identity enforcement: ON (Ed25519 key + one-time pairing code required)")
 	} else {

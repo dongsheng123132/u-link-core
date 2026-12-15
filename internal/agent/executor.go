@@ -1,22 +1,26 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/dongsheng123132/remote-agent/internal/outcap"
 )
 
 const defaultTimeout = 5 * time.Minute
 
 // ExecResult holds the result of a buffered (non-streaming) command execution.
 type ExecResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
+	Stdout     string
+	Stderr     string
+	ExitCode   int
+	Truncated  bool
+	TotalBytes int
+	TimedOut   bool
 }
 
 // ChunkKind labels which pipe a streaming chunk came from.
@@ -47,23 +51,61 @@ func Execute(command string) ExecResult {
 // ExecuteWithShell is like Execute but allows the caller to pick the
 // runner (powershell, cmd, sh).  Empty shell = platform default.
 func ExecuteWithShell(command, shell string) ExecResult {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	return ExecuteWithOptions(command, shell, defaultTimeout, 0)
+}
+
+// ExecuteWithOptions is the v0.6 entry point used by the agent's buffered
+// exec path. timeout <= 0 uses the legacy five-minute default. maxOutput <= 0
+// applies a safety ceiling (outcap.HardLimit) for old clients; new clients
+// send an explicit budget (64 KiB by default). Output is kept as head+tail and
+// carries an explicit truncation marker + counters so AI callers know it was
+// clipped. The full output is never buffered in memory.
+func ExecuteWithOptions(command, shell string, timeout time.Duration, maxOutput int) ExecResult {
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	limit := effectiveOutputLimit(maxOutput)
+	perStream := outcap.PerStreamLimit(limit)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := buildCmdShell(ctx, command, shell)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	outBuf := outcap.NewBuffer(perStream)
+	errBuf := outcap.NewBuffer(perStream)
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 
 	err := cmd.Run()
-	exitCode := classifyExitErr(err, ctx, &stderr)
+	timedOut := ctx.Err() == context.DeadlineExceeded
+	if timedOut {
+		// Put the notice inside the bounded stderr so the controller/agent
+		// both see why the command stopped and the limit still holds.
+		_, _ = errBuf.Write([]byte("\ncommand timed out after " + timeout.String()))
+	}
+	exitCode := classifyExitErr(err, ctx)
 
 	return ExecResult{
-		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
-		ExitCode: exitCode,
+		Stdout:     outBuf.String(),
+		Stderr:     errBuf.String(),
+		ExitCode:   exitCode,
+		Truncated:  outBuf.Truncated() || errBuf.Truncated(),
+		TotalBytes: outBuf.Total() + errBuf.Total(),
+		TimedOut:   timedOut,
 	}
+}
+
+func effectiveOutputLimit(max int) int {
+	if max <= 0 {
+		return outcap.HardLimit
+	}
+	if max > outcap.HardLimit {
+		return outcap.HardLimit
+	}
+	if max < 2 {
+		return 2
+	}
+	return max
 }
 
 // RunStream starts a command and emits Chunks on the returned channel
@@ -108,7 +150,7 @@ func RunStream(ctx context.Context, command, shell string) (
 		close(chunkCh)
 
 		err := cmd.Wait()
-		exitCode := classifyExitErr(err, ctx, nil)
+		exitCode := classifyExitErr(err, ctx)
 		resultCh <- exitCode
 		close(resultCh)
 	}()
@@ -134,24 +176,19 @@ func pumpPipe(r io.ReadCloser, kind ChunkKind, out chan<- Chunk, wg *sync.WaitGr
 	}
 }
 
-// classifyExitErr converts a *exec.ExitError, a context deadline, or
-// a nil err into a single int exit code, optionally appending a timeout
-// message to a stderr buffer (only used by buffered Execute).
-func classifyExitErr(err error, ctx context.Context, stderrBuf *bytes.Buffer) int {
+// classifyExitErr converts a context cancellation/deadline, a *exec.ExitError,
+// or a nil err into a single int exit code. Context termination wins over the
+// synthetic -1 from the killed process so callers can distinguish timeout.
+func classifyExitErr(err error, ctx context.Context) int {
+	if ctx != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled)) {
+		return -1
+	}
 	if err == nil {
 		return 0
 	}
-	if exitErr, ok := err.(*exec.ExitError); ok {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
-	}
-	if ctx.Err() == context.DeadlineExceeded {
-		if stderrBuf != nil {
-			stderrBuf.WriteString("command timed out after " + defaultTimeout.String())
-		}
-		return -1
-	}
-	if stderrBuf != nil {
-		stderrBuf.WriteString(err.Error())
 	}
 	return -1
 }
